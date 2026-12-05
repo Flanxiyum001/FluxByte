@@ -64,3 +64,50 @@ jobs:
           if (echo forbidden > "$mnt/assets/new.txt"); then exit 1; fi
           fusermount3 -u "$mnt"
           wait "$pid"
+      - name: Install pinned patched WinFsp test SDK on disposable runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP 'winfsp-2.2.26194.msi'
+          Invoke-WebRequest -Uri 'https://github.com/winfsp/winfsp/releases/download/v2.2B3/winfsp-2.2.26194.msi' -OutFile $msi
+          if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne '7B41020618CDCC33D699D0E15C1DF660F0762A09B57080049C565857AC00BD9D') { throw 'WinFsp checksum mismatch' }
+          if ((Get-AuthenticodeSignature $msi).Status -ne 'Valid') { throw 'WinFsp signature invalid' }
+          $p = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', 'ADDLOCAL=ALL') -Wait -PassThru
+          if ($p.ExitCode -notin @(0,3010)) { throw "WinFsp install failed: $($p.ExitCode)" }
+      - name: Compile and test Windows WinFsp adapter
+        if: runner.os == 'Windows'
+        run: cargo +stable test --all-targets --features windows-winfsp
+      - name: Windows mount smoke test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo +stable build --features windows-winfsp --bin fluxbyte-winfsp
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $drive = 'R:'
+          if (Test-Path "$drive\") { throw 'Test drive occupied' }
+          $p = [System.Diagnostics.Process]::new()
+          $p.StartInfo.FileName = (Resolve-Path 'target/debug/fluxbyte-winfsp.exe').Path
+          $p.StartInfo.Arguments = "demo $drive $sid"
+          $p.StartInfo.UseShellExecute = $false
+          $p.StartInfo.RedirectStandardInput = $true
+          try {
+            if (-not $p.Start()) { throw 'Unable to start demo' }
+            for ($i=0; $i -lt 50 -and -not (Test-Path "$drive\assets"); $i++) {
+              if ($p.HasExited) { throw 'Demo terminated before mounting' }
+              Start-Sleep -Milliseconds 200
+            }
+            if (-not (Test-Path "$drive\assets")) { throw 'Mount did not appear' }
+            if ((Get-Content "$drive\ASSETS\HELLO.TXT" -Raw).Trim() -ne 'Hello from FluxByte!') { throw 'Read mismatch' }
+            if ((Get-Item "$drive\assets\deferred.bin").Length -ne 4194304) { throw 'Size mismatch' }
+            $stream = [System.IO.File]::OpenRead("$drive\assets\deferred.bin")
+            try { if ($stream.ReadByte() -ne 88) { throw 'Deferred byte mismatch' } } finally { $stream.Dispose() }
+            $denied = $false
+            try { [System.IO.File]::WriteAllText("$drive\assets\new.txt",'forbidden') } catch { $denied = $true }
+            if (-not $denied) { throw 'Unexpected write success' }
+            $p.StandardInput.WriteLine()
+            if (-not $p.WaitForExit(15000)) { throw 'Unmount timed out' }
+            if ($p.ExitCode -ne 0 -or (Test-Path "$drive\")) { throw 'Unmount failed' }
+          } finally {
+            if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
+            $p.Dispose()
+          }

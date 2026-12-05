@@ -59,7 +59,7 @@ The CLI and Instant Play SDK use a bounded source pool (default four workers, ma
 
 ## Virtual filesystem (Linux prototype)
 
-Run `cargo run --features linux-fuse --bin fluxbyte-vfs -- demo MOUNTPOINT` with an existing empty private directory and working Linux FUSE support. List files and read them with ordinary commands. The synthetic fixture mounts after fetching its file index and fetches file chunks only on read. The mount is read-only, owner-only and non-executable. See [VFS guide](docs/vfs.md). The portable core also provides cache-only range readiness and explicit read-ahead APIs. Add `--prepare-startup` to the authorized mount command to warm publisher-marked startup file chunks. Windows and macOS mount adapters are not yet implemented.
+Run `cargo run --features linux-fuse --bin fluxbyte-vfs -- demo MOUNTPOINT` with an existing empty private directory and working Linux FUSE support. List files and read them with ordinary commands. The synthetic fixture mounts after fetching its file index and fetches file chunks only on read. The mount is read-only, owner-only and non-executable. See [VFS guide](docs/vfs.md). The portable core also provides cache-only range readiness and explicit read-ahead APIs. Add `--prepare-startup` to the authorized mount command to warm publisher-marked startup file chunks. The optional Windows WinFsp adapter is now implemented as an experimental read-only data drive. See [Windows mount guide](docs/windows-winfsp.md) for the patched-driver prerequisite and access restrictions. macOS mounting remains planned.
 
 ## Roadmap
 
@@ -68,6 +68,7 @@ Run `cargo run --features linux-fuse --bin fluxbyte-vfs -- demo MOUNTPOINT` with
 3. Explicit opt-in authenticated private-network transfers, source fallback and session upload allowance (experimental; see peer guide). Private LAN discovery and bounded parallel source scheduling implemented; bandwidth-rate controls pending.
 4. Publisher-controlled asset streaming SDK and original terminal game demo (implemented; original demo CI passed). Integrate an existing authorized graphical game next.
 5. Portable VFS and optional Linux FUSE adapter (experimental; validation pending).
-6. Authorized graphical game integration, Windows mount adapter, predictive prefetch, WAN P2P and cross-platform launcher.
+6. Optional Windows WinFsp adapter (experimental; Windows build and mount validation pending).
+7. Authorized graphical game integration, predictive prefetch, WAN P2P and cross-platform launcher.
 
 See [security policy](SECURITY.md) and [architecture](docs/architecture.md). Proposed project license: Apache-2.0; formal license file and dependency review are pending. Do not assume commercial game redistribution rights.

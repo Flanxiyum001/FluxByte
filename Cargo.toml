@@ -27,6 +27,7 @@ rcgen = "0.14"
 [features]
 default = []
 linux-fuse = ["dep:fuser", "dep:libc"]
+windows-winfsp = ["dep:winfsp_wrs", "dep:winfsp_wrs_build"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.14.0", default-features = false, features = ["abi-7-31"], optional = true }
@@ -36,3 +37,14 @@ libc = { version = "0.2", optional = true }
 name = "fluxbyte-vfs"
 path = "src/bin/fluxbyte-vfs.rs"
 required-features = ["linux-fuse"]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winfsp_wrs = { version = "=0.4.1", default-features = false, optional = true }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winfsp_wrs_build = { version = "=0.4.1", optional = true }
+
+[[bin]]
+name = "fluxbyte-winfsp"
+path = "src/bin/fluxbyte-winfsp.rs"
+required-features = ["windows-winfsp"]

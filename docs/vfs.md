@@ -46,8 +46,10 @@ Portable Rust callers can use:
 
 Read-ahead is an explicit application hint, not predictive background streaming. A hint can fetch whole chunks larger than the requested range; the additional byte cap prevents exceeding the caller's allowance. Failed calls may leave completed verified chunks cached, with their bytes charged to the session. Readiness is a snapshot and never substitutes for verification during a read. Use these calls outside frame-critical threads. No changes to the signed schema or existing lazy read behavior.
 
+For the optional Windows adapter, see [Windows WinFsp](windows-winfsp.md). Windows rejects case collisions and reserved names.
+
 ## Security and limitations
 
-Read-only, owner-only, noexec, nosuid and nodev. No symlinks, special files, executable launch, game scanning or DRM/anti-cheat interference. Missing data can block reads; corruption or exhausted budget returns an error, never partial fabricated data. The adapter is intentionally serial at the filesystem callback level; chunks in one read can be retrieved concurrently. Page cache can reuse verified data. No background prefetch, writable save overlay, Windows/macOS mount, performance or universal mmap guarantee. Keep the application binary and writable state outside the mount. Real graphical application integration, cross-platform mounts, benchmarks and security audit are release gates.
+Read-only, owner-only, noexec, nosuid and nodev. No symlinks, special files, executable launch, game scanning or DRM/anti-cheat interference. Missing data can block reads; corruption or exhausted budget returns an error, never partial fabricated data. The adapter is intentionally serial at the filesystem callback level; chunks in one read can be retrieved concurrently. Page cache can reuse verified data. No background prefetch, writable save overlay, macOS mount, performance or universal mmap guarantee. Keep the application binary and writable state outside the mount. Real graphical application integration, cross-platform mounts, benchmarks and security audit are release gates.
 
 CI runs portable unit tests and compiles the optional Linux adapter. The actual mount smoke test runs only if the Linux runner exposes a usable FUSE device and helper; a skip is not evidence of successful mounting.

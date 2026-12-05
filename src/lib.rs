@@ -6,6 +6,9 @@ pub mod discovery;
 pub mod instant;
 pub mod parallel;
 pub mod vfs;
+pub mod windows_namespace;
+#[cfg(all(target_os = "windows", feature = "windows-winfsp"))]
+pub mod windows_winfsp;
 #[cfg(all(target_os = "linux", feature = "linux-fuse"))]
 pub mod linux_fuse;
 use ed25519_dalek::{Signature, VerifyingKey};
