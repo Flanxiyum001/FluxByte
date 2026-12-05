@@ -154,6 +154,7 @@ impl Tree {
 /// by the adapter; chunks within a range can be fetched in parallel.
 pub struct Vfs {
     tree: Tree,
+    startup: Vec<Chunk>,
     cache: Cache,
     pool: SourcePool,
     remaining: u64,
@@ -178,7 +179,18 @@ impl Vfs {
         let bytes = cache.read(index)?.ok_or(VfsError::Index("verified index unavailable"))?;
         let tree = Tree::parse(&bytes, manifest, index_hash)?;
         let stored = outcome.report.delivery.stored_bytes;
-        Ok(Self { tree, cache, pool, remaining: budget - stored, stored, source_offset: 1 })
+        // Only startup chunks actually referenced by this namespace are
+        // eligible. Manifest ordering is stable and hashes are unique.
+        let referenced: HashSet<&str> = tree.nodes.iter().flat_map(|node| {
+            match &node.kind {
+                Kind::File { extents, .. } => extents.as_slice(),
+                Kind::Directory(_) => &[],
+            }
+        }).map(|e| e.chunk.hash.as_str()).collect();
+        let startup = manifest.plan().into_iter()
+            .filter(|c| c.startup && referenced.contains(c.hash.as_str()))
+            .cloned().collect();
+        Ok(Self { tree, startup, cache, pool, remaining: budget - stored, stored, source_offset: 1 })
     }
     pub fn info(&self, inode: u64) -> Result<NodeInfo, VfsError> { self.tree.info(inode) }
     pub fn lookup(&self, parent: u64, name: &str) -> Result<u64, VfsError> { self.tree.lookup(parent, name) }
@@ -190,27 +202,89 @@ impl Vfs {
     #[cfg(all(target_os = "linux", feature = "linux-fuse"))]
     pub(crate) fn cache_root(&self) -> &std::path::Path { self.cache.root() }
 
+    /// Remaining session allowance for newly stored payload. Does not
+    /// include wire overhead or previously cached data.
+    pub fn remaining_bytes(&self) -> u64 { self.remaining }
+
+    /// Resolve a validated virtual path without opening any host filesystem path.
+    /// The empty string denotes the virtual root.
+    pub fn resolve(&self, path: &str) -> Result<u64, VfsError> {
+        if path.is_empty() { return Ok(ROOT); }
+        let mut inode = ROOT;
+        for part in components(path)? { inode = self.lookup(inode, part)?; }
+        Ok(inode)
+    }
+
+    /// Warm only the file chunks marked startup by the signed publisher
+    /// manifest. Explicit opt-in; open() stays metadata-only. The additional
+    /// allowance cannot exceed the remaining session allowance.
+    /// Returns newly stored bytes, excluding the already loaded index.
+    pub fn prepare_startup(&mut self, max_new_bytes: u64) -> Result<u64, VfsError> {
+        let chunks = self.startup.clone();
+        self.ensure_chunks(&chunks, max_new_bytes)
+    }
+
+    fn spans(&self, inode: u64, offset: u64, length: usize) -> Result<(u64, Vec<(u64, Chunk)>), VfsError> {
+        if length > MAX_READ { return Err(VfsError::Range); }
+        let Kind::File { size, extents } = &self.tree.node(inode)?.kind else { return Err(VfsError::NotFile); };
+        if offset >= *size || length == 0 { return Ok((offset, Vec::new())); }
+        let end = offset.saturating_add(length as u64).min(*size);
+        let first = extents.partition_point(|e| e.offset + u64::from(e.chunk.size) <= offset);
+        let spans = extents[first..].iter().take_while(|e| e.offset < end)
+            .map(|e| (e.offset, e.chunk.clone())).collect();
+        Ok((end, spans))
+    }
+
+    fn unique(spans: &[(u64, Chunk)]) -> Vec<Chunk> {
+        let mut seen = HashSet::new();
+        spans.iter().filter(|(_,c)| seen.insert(c.hash.clone())).map(|(_,c)| c.clone()).collect()
+    }
+
+    fn ensure_chunks(&mut self, chunks: &[Chunk], max_new_bytes: u64) -> Result<u64, VfsError> {
+        let mut allowance = self.remaining.min(max_new_bytes);
+        let before = self.stored;
+        for batch in chunks.chunks(self.pool.width()) {
+            let outcome = self.pool.batch(&self.cache, batch, allowance, self.source_offset, &|| false);
+            self.source_offset = self.source_offset.wrapping_add(batch.len());
+            let stored = outcome.report.delivery.stored_bytes;
+            allowance -= stored;
+            self.remaining -= stored;
+            self.stored += stored;
+            // Account for completed verified writes even on partial failure.
+            if let Some(error) = outcome.error { return Err(error.into()); }
+        }
+        Ok(self.stored - before)
+    }
+
+    /// Cache-only range readiness. No network calls or budget changes.
+    /// Whole overlapping chunks are reverified; EOF/empty ranges are ready.
+    /// The result is a snapshot, not a guarantee against later disk failure.
+    pub fn range_ready(&self, inode: u64, offset: u64, length: usize) -> Result<bool, VfsError> {
+        let (_, spans) = self.spans(inode, offset, length)?;
+        for chunk in Self::unique(&spans) {
+            if self.cache.read(&chunk)?.is_none() { return Ok(false); }
+        }
+        Ok(true)
+    }
+
+    /// Explicit synchronous read-ahead hint. Fetch overlapping whole chunks
+    /// (at most MAX_READ logical bytes per call) without assembling output.
+    /// The caller supplies a separate per-call new-payload allowance.
+    /// A failed call may leave verified chunks cached, charged to the session.
+    /// No automatic speculation, thread or unbounded queue is created.
+    pub fn prefetch_range(&mut self, inode: u64, offset: u64, length: usize,
+        max_new_bytes: u64) -> Result<u64, VfsError>
+    {
+        let (_, spans) = self.spans(inode, offset, length)?;
+        self.ensure_chunks(&Self::unique(&spans), max_new_bytes)
+    }
+
     /// Read at most MAX_READ bytes. Fetch only overlapping whole chunks.
     /// Missing/corrupted chunks are fetched and verified; errors return no
     /// partial range or zero-filled substitutes. EOF is the only short read.
     pub fn read(&mut self, inode: u64, offset: u64, length: usize) -> Result<Vec<u8>, VfsError> {
-        if length > MAX_READ { return Err(VfsError::Range); }
-        let Kind::File { size, extents } = &self.tree.node(inode)?.kind else { return Err(VfsError::NotFile); };
-        if offset >= *size || length == 0 { return Ok(Vec::new()); }
-        let end = offset.saturating_add(length as u64).min(*size);
-        let first = extents.partition_point(|e| e.offset + u64::from(e.chunk.size) <= offset);
-        let spans: Vec<_> = extents[first..].iter().take_while(|e| e.offset < end)
-            .map(|e| (e.offset, e.chunk.clone())).collect();
-        let mut seen = HashSet::new();
-        let unique: Vec<_> = spans.iter().filter(|(_,c)| seen.insert(c.hash.clone())).map(|(_,c)| c.clone()).collect();
-        for batch in unique.chunks(self.pool.width()) {
-            let outcome = self.pool.batch(&self.cache, batch, self.remaining, self.source_offset, &|| false);
-            self.source_offset = self.source_offset.wrapping_add(batch.len());
-            let stored = outcome.report.delivery.stored_bytes;
-            self.remaining -= stored;
-            self.stored += stored;
-            if let Some(error) = outcome.error { return Err(error.into()); }
-        }
+        let (end, spans) = self.spans(inode, offset, length)?;
+        self.ensure_chunks(&Self::unique(&spans), self.remaining)?;
         let mut data = Vec::with_capacity((end-offset) as usize);
         for (start, chunk) in spans {
             let bytes = self.cache.read(&chunk)?.ok_or_else(|| DeliveryError::Unavailable(chunk.hash.clone()))?;
@@ -231,6 +305,9 @@ mod tests {
 
     struct Fixture { manifest: VerifiedManifest, hash: String, data: HashMap<String, Vec<u8>>, a: String, b: String }
     fn fixture(change: impl FnOnce(&mut FileIndex)) -> Fixture {
+        fixture_with_startup(change, false)
+    }
+    fn fixture_with_startup(change: impl FnOnce(&mut FileIndex), startup_a: bool) -> Fixture {
         let a_data = vec![b'a'; 64*1024];
         let b_data = b"tail".to_vec();
         let a = blake3::hash(&a_data).to_hex().to_string();
@@ -244,7 +321,7 @@ mod tests {
         let index_bytes = serde_json::to_vec(&index).unwrap();
         let hash = blake3::hash(&index_bytes).to_hex().to_string();
         let data: HashMap<_,_> = [(a.clone(),a_data),(b.clone(),b_data),(hash.clone(),index_bytes)].into_iter().collect();
-        let chunks = data.iter().map(|(h,d)| Chunk { hash:h.clone(),size:d.len() as u32,startup:h==&hash }).collect();
+        let chunks = data.iter().map(|(h,d)| Chunk { hash:h.clone(),size:d.len() as u32,startup:h==&hash || (startup_a && h==&a) }).collect();
         let key = SigningKey::from_bytes(&[42;32]);
         let bytes = serde_json::to_vec(&Manifest { schema:1,package:"vfs-fixture".into(),version:1,chunks }).unwrap();
         let mut msg = b"fluxbyte-manifest-v1\0".to_vec(); msg.extend_from_slice(&bytes);
@@ -342,4 +419,77 @@ mod tests {
         assert!(matches!(v.read(ROOT,0,1),Err(VfsError::NotFile)));
         assert!(v.info(0).is_err());
     }
+    #[test]
+    fn explicit_startup_preparation_leaves_deferred_chunks_unfetched() {
+        let f=fixture_with_startup(|_|{},true); let tmp=tempfile::tempdir().unwrap();
+        let log=Arc::new(Mutex::new(vec![]));
+        let mut v=open(&f,Cache::open(tmp.path()).unwrap(),u64::MAX,false,log.clone()).unwrap();
+        assert_eq!(*log.lock().unwrap(),vec![f.hash.clone()]);
+        assert_eq!(v.prepare_startup(65536).unwrap(),65536);
+        assert_eq!(*log.lock().unwrap(),vec![f.hash.clone(),f.a.clone()]);
+        assert_eq!(v.prepare_startup(0).unwrap(),0);
+        let ino=map(&v);
+        assert_eq!(v.read(ino,0,2).unwrap(),b"aa");
+        assert!(!tmp.path().join(&f.b).exists());
+    }
+    #[test]
+    fn range_readiness_is_cache_only_and_prefetch_reuses_verified_data() {
+        let f=fixture(|_|{}); let tmp=tempfile::tempdir().unwrap();
+        let log=Arc::new(Mutex::new(vec![]));
+        let mut v=open(&f,Cache::open(tmp.path()).unwrap(),u64::MAX,false,log.clone()).unwrap();
+        let ino=map(&v); let before=v.remaining_bytes();
+        assert!(!v.range_ready(ino,65536,4).unwrap());
+        assert_eq!(v.remaining_bytes(),before);
+        assert_eq!(log.lock().unwrap().len(),1);
+        assert_eq!(v.prefetch_range(ino,65536,1,4).unwrap(),4);
+        assert!(v.range_ready(ino,65536,4).unwrap());
+        assert_eq!(v.prefetch_range(ino,65536,4,0).unwrap(),0);
+        assert_eq!(v.read(ino,65536,4).unwrap(),b"tail");
+        assert_eq!(v.remaining_bytes(),before-4);
+        assert_eq!(log.lock().unwrap().len(),2);
+    }
+    #[test]
+    fn prefetch_respects_per_call_budget_and_accounts_partial_success() {
+        let f=fixture(|_|{}); let tmp=tempfile::tempdir().unwrap();
+        let log=Arc::new(Mutex::new(vec![]));
+        let mut v=open(&f,Cache::open(tmp.path()).unwrap(),u64::MAX,false,log.clone()).unwrap();
+        let ino=map(&v); let before=v.remaining_bytes();
+        assert!(matches!(v.prefetch_range(ino,0,1,65535),Err(VfsError::Delivery(DeliveryError::Budget))));
+        assert_eq!(log.lock().unwrap().len(),1);
+        // First chunk can be fetched, but the tail exceeds this call's cap.
+        assert!(matches!(v.prefetch_range(ino,65534,6,65536),Err(VfsError::Delivery(DeliveryError::Budget))));
+        assert_eq!(v.remaining_bytes(),before-65536);
+        assert!(v.range_ready(ino,0,1).unwrap());
+        assert!(!v.range_ready(ino,65536,4).unwrap());
+        assert_eq!(v.prefetch_range(ino,65534,6,4).unwrap(),4);
+        assert_eq!(v.read(ino,65534,6).unwrap(),b"aatail");
+    }
+    #[test]
+    fn readiness_rejects_corrupted_cache_and_prefetch_repairs_it() {
+        let f=fixture(|_|{}); let tmp=tempfile::tempdir().unwrap();
+        let mut v=open(&f,Cache::open(tmp.path()).unwrap(),u64::MAX,false,Arc::new(Mutex::new(vec![]))).unwrap();
+        let ino=map(&v);
+        v.prefetch_range(ino,65536,4,4).unwrap();
+        std::fs::write(tmp.path().join(&f.b),b"fail").unwrap();
+        assert!(!v.range_ready(ino,65536,4).unwrap());
+        assert_eq!(v.prefetch_range(ino,65536,4,4).unwrap(),4);
+        assert_eq!(v.read(ino,65536,4).unwrap(),b"tail");
+    }
+    #[test]
+    fn virtual_resolution_and_range_boundaries() {
+        let f=fixture(|_|{}); let tmp=tempfile::tempdir().unwrap();
+        let log=Arc::new(Mutex::new(vec![]));
+        let mut v=open(&f,Cache::open(tmp.path()).unwrap(),u64::MAX,false,log.clone()).unwrap();
+        let ino=v.resolve("assets/map.bin").unwrap();
+        assert_eq!(ino,map(&v));
+        assert_eq!(v.resolve("").unwrap(),ROOT);
+        assert!(v.resolve("../secret").is_err());
+        assert!(v.resolve("assets/map.bin/child").is_err());
+        assert!(v.range_ready(ino,u64::MAX,1).unwrap());
+        assert_eq!(v.prefetch_range(ino,0,0,0).unwrap(),0);
+        assert!(v.prefetch_range(ino,0,MAX_READ+1,u64::MAX).is_err());
+        assert!(v.range_ready(ROOT,0,1).is_err());
+        assert_eq!(log.lock().unwrap().len(),1);
+    }
+
 }

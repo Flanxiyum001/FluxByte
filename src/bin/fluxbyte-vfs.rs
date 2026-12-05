@@ -9,7 +9,7 @@ mod linux {
     use fluxbyte::vfs::{FileEntry,FileIndex,Vfs};
     use std::{collections::HashMap,fs::File,io::{self,Read},path::Path};
 
-    const USAGE:&str="fluxbyte-vfs demo MOUNTPOINT | mount MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE INDEX_HASH MOUNTPOINT MAX_MISSING_BYTES [HTTPS_ORIGIN ...]";
+    const USAGE:&str="fluxbyte-vfs demo MOUNTPOINT | mount MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE INDEX_HASH MOUNTPOINT MAX_MISSING_BYTES [--prepare-startup] [HTTPS_ORIGIN ...]";
     fn decode<const N:usize>(s:&str)->Result<[u8;N],io::Error>{
         let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"invalid hex");
         if s.len()!=N*2||!s.is_ascii(){return Err(invalid());}
@@ -50,14 +50,21 @@ mod linux {
     pub fn run()->Result<(),Box<dyn std::error::Error>>{
         let a:Vec<String>=std::env::args().skip(1).collect();
         if a.len()==2&&a[0]=="demo"{return demo(Path::new(&a[1]));}
-        if a.len()<10||a.len()>26||a[0]!="mount"{return Err(USAGE.into());}
+        if a.len()<10||a.len()>27||a[0]!="mount"{return Err(USAGE.into());}
         let mut bytes=Vec::new();
         File::open(&a[1])?.take(MAX_MANIFEST as u64+1).read_to_end(&mut bytes)?;
         let manifest=VerifiedManifest::verify(&bytes,&Signature::from_bytes(&decode::<64>(&a[2])?),
             &VerifyingKey::from_bytes(&decode::<32>(&a[3])?)?,&a[4],a[5].parse()?)?;
         let cache=Cache::open(Path::new(&a[6]))?;
-        let sources:Vec<Source>=a[10..].iter().map(|s|HttpsSource::new(s).map(|x|Box::new(x) as Source)).collect::<Result<_,_>>()?;
-        let vfs=Vfs::open(&manifest,cache,sources,&a[7],a[9].parse()?,DEFAULT_WORKERS)?;
+        let prepare=a.get(10).map(String::as_str)==Some("--prepare-startup");
+        let origin_start=if prepare {11} else {10};
+        let sources:Vec<Source>=a[origin_start..].iter().map(|s|HttpsSource::new(s).map(|x|Box::new(x) as Source)).collect::<Result<_,_>>()?;
+        let mut vfs=Vfs::open(&manifest,cache,sources,&a[7],a[9].parse()?,DEFAULT_WORKERS)?;
+        if prepare {
+            let allowance=vfs.remaining_bytes();
+            let stored=vfs.prepare_startup(allowance)?;
+            println!("Startup assets prepared: {stored} new bytes; {} bytes remaining",vfs.remaining_bytes());
+        }
         fluxbyte::linux_fuse::mount(vfs,Path::new(&a[8]))?;
         Ok(())
     }

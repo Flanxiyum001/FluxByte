@@ -15,7 +15,7 @@ Experimental Rust infrastructure for verified, progressive software delivery. Th
 - Explicit, opt-in LAN endpoint discovery with bounded UDP probes; discovered endpoints are untrusted until TLS authentication.
 - Publisher-integrated Instant Play SDK: signed asset index, verified startup subset, background delivery and demand-priority reads.
 - Bounded parallel chunk delivery across explicitly approved peer and HTTPS sources, shared byte reservation and startup barrier.
-- Read-only virtual filesystem core with authenticated file index, lazy range reads and optional Linux FUSE mount.
+- Read-only virtual filesystem core with authenticated file index, lazy range reads, explicit startup warming and bounded range prefetch, plus an optional Linux FUSE mount.
 - Original playable terminal mini-game and negative security tests.
 
 This is not a launcher, game installer, or a production security boundary. It does not launch external games, integrate with Steam, modify processes, or bypass DRM or anti-cheat. The bundled native terminal game demonstrates publisher-integrated asset delivery. No commercial game compatibility or ban-free guarantee is claimed.
@@ -59,7 +59,7 @@ The CLI and Instant Play SDK use a bounded source pool (default four workers, ma
 
 ## Virtual filesystem (Linux prototype)
 
-Run `cargo run --features linux-fuse --bin fluxbyte-vfs -- demo MOUNTPOINT` with an existing empty private directory and working Linux FUSE support. List files and read them with ordinary commands. The synthetic fixture mounts after fetching its file index and fetches file chunks only on read. The mount is read-only, owner-only and non-executable. See [VFS guide](docs/vfs.md). Windows and macOS mount adapters are not yet implemented.
+Run `cargo run --features linux-fuse --bin fluxbyte-vfs -- demo MOUNTPOINT` with an existing empty private directory and working Linux FUSE support. List files and read them with ordinary commands. The synthetic fixture mounts after fetching its file index and fetches file chunks only on read. The mount is read-only, owner-only and non-executable. See [VFS guide](docs/vfs.md). The portable core also provides cache-only range readiness and explicit read-ahead APIs. Add `--prepare-startup` to the authorized mount command to warm publisher-marked startup file chunks. Windows and macOS mount adapters are not yet implemented.
 
 ## Roadmap
 
