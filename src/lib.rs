@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Experimental verified delivery primitives. No game execution.
 pub mod delivery;
+pub mod peer;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

@@ -28,6 +28,8 @@ pub enum DeliveryError {
     CachePath,
     #[error("missing-byte budget exceeded")]
     Budget,
+    #[error("peer transfer failed or was denied")]
+    Peer,
     #[error("no usable source for chunk {0}")]
     Unavailable(String),
     #[error("too many sources")]

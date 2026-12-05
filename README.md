@@ -4,13 +4,14 @@
 
 Experimental Rust infrastructure for verified, progressive software delivery. The goal is to start authorized native applications with a minimal startup subset, then retrieve remaining data from official servers and consenting peers.
 
-## Current status: experimental HTTPS delivery prototype
+## Current status: experimental HTTPS and private-peer delivery prototype
 
 - Signed manifests with an externally trusted Ed25519 key and explicit package/version checks.
 - Bounded BLAKE3 chunk verification and startup-first scheduling.
 - HTTPS chunk origins, bounded retries and verified source fallback.
 - Persistent content-addressed cache with atomic writes, revalidation and chunk-level resume.
 - Startup-only or complete retrieval, explicit missing-byte budget and CLI.
+- Explicit TLS 1.3 friend-to-friend transfers, approved manifest allowlist, session upload allowance and HTTPS fallback.
 - Synthetic example and negative security tests.
 
 This is not a launcher, game installer, or a production security boundary. It does not execute games, integrate with Steam, modify processes, or bypass DRM or anti-cheat. No commercial game compatibility or ban-free guarantee is claimed.
@@ -39,11 +40,15 @@ cargo run -- all manifest.json SIGNATURE_HEX TRUSTED_PUBLIC_KEY_HEX PACKAGE MIN_
 
 These are command templates, not real endpoints or credentials. Multiple explicitly approved HTTPS origins can be supplied; omit all origins for cache-only verification. The byte budget counts newly stored payload, not network overhead or failed attempts. Completed chunks survive ordinary interruption and are verified again on restart; partially received chunks restart from zero. No files are assembled or launched yet. HTTP integration against a real TLS endpoint, benchmarks and security review remain release gates.
 
+## Private friend-to-friend transfers
+
+See [peer setup and security boundaries](docs/peer.md). No peer listener starts unless explicitly requested. Use only content you have permission to redistribute.
+
 ## Roadmap
 
 1. Verified delivery primitives (this change).
 2. HTTPS origin fetching, persistent atomic cache and chunk-level resume (implemented; integration testing pending). Real benchmark harness pending.
-3. Explicit opt-in authenticated LAN transfers, source fallback and upload limits.
+3. Explicit opt-in authenticated private-network transfers, source fallback and session upload allowance (experimental; see peer guide). Discovery, parallelism and bandwidth-rate controls pending.
 4. Publisher-controlled asset streaming demo in an open-source game.
 5. On-demand filesystem adapters, predictive prefetch, WAN P2P and cross-platform launcher.
 
