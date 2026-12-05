@@ -67,6 +67,10 @@ impl FileSystemInterface for Adapter{
     const GET_SECURITY_BY_NAME_DEFINED:bool=true;
     const GET_SECURITY_DEFINED:bool=true;
     const OPEN_DEFINED:bool=true;
+    // WinFsp's create dispatcher requires the create/open/overwrite
+    // entry points even for a read-only volume. Never allow mutations.
+    const CREATE_DEFINED:bool=true;
+    const OVERWRITE_DEFINED:bool=true;
     const CLOSE_DEFINED:bool=true;
     const GET_FILE_INFO_DEFINED:bool=true;
     const READ_DEFINED:bool=true;
@@ -96,6 +100,12 @@ impl FileSystemInterface for Adapter{
         if info.directory && opts.is(CreateOptions::FILE_NON_DIRECTORY_FILE){return Err(w::STATUS_FILE_IS_A_DIRECTORY);}
         if !info.directory && opts.is(CreateOptions::FILE_DIRECTORY_FILE){return Err(w::STATUS_NOT_A_DIRECTORY);}
         Ok((info.inode as usize,metadata(info)))
+    }
+    fn create(&self,_:&U16CStr,_:w::CreateFileInfo,_:SecurityDescriptor)->Result<(usize,FileInfo),NTSTATUS>{
+        Err(w::STATUS_MEDIA_WRITE_PROTECTED)
+    }
+    fn overwrite(&self,_:usize,_:FileAttributes,_:bool,_:u64)->Result<FileInfo,NTSTATUS>{
+        Err(w::STATUS_MEDIA_WRITE_PROTECTED)
     }
     fn close(&self,_:usize){}
     fn get_file_info(&self,ino:usize)->Result<FileInfo,NTSTATUS>{Ok(metadata(self.info(ino)?))}
