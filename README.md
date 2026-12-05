@@ -62,6 +62,14 @@ The CLI and Instant Play SDK use a bounded source pool (default four workers, ma
 
 Run `cargo run --features linux-fuse --bin fluxbyte-vfs -- demo MOUNTPOINT` with an existing empty private directory and working Linux FUSE support. List files and read them with ordinary commands. The synthetic fixture mounts after fetching its file index and fetches file chunks only on read. The mount is read-only, owner-only and non-executable. See [VFS guide](docs/vfs.md). The portable core also provides cache-only range readiness and explicit read-ahead APIs. Add `--prepare-startup` to the authorized mount command to warm publisher-marked startup file chunks. The optional Windows WinFsp adapter is now implemented as an experimental read-only data drive. See [Windows mount guide](docs/windows-winfsp.md) for the patched-driver prerequisite and access restrictions. macOS mounting remains planned.
 
+## Adaptive delivery, private WAN and desktop launcher
+
+- Opt-in `Prepared::enable_adaptive_bandwidth(Duration)` adjusts background batch concurrency within the configured pool. It reduces width after slow batches or demand, not a hard bytes-per-second limit.
+- Explicit mesh-VPN WAN peer mode: see [validation and operation guide](docs/validation.md). No automatic public discovery or port forwarding.
+- Desktop delivery launcher: build with `cargo build --release --bin fluxbyte`, then run `python desktop/launcher.py` (Python 3 with Tk). It invokes only the explicitly chosen trusted FluxByte binary, not games.
+- Run `cargo run --release --example peer_benchmark` for a measured synthetic TCP/TLS loopback benchmark. Real network/game measurements remain outstanding.
+- CI includes a RustSec dependency advisory scan. A passing scan is not an independent security audit.
+
 ## Roadmap
 
 1. Verified delivery primitives (this change).
@@ -71,6 +79,6 @@ Run `cargo run --features linux-fuse --bin fluxbyte-vfs -- demo MOUNTPOINT` with
 5. Portable VFS and optional Linux FUSE adapter (experimental; validation pending).
 6. Optional Windows WinFsp adapter (experimental; Windows build and mount validation pending).
 7. Opt-in Instant Play predictive prioritization (experimental; validation pending).
-8. Adaptive bandwidth management, authorized graphical game integration, WAN P2P and cross-platform launcher.
+8. Experimental adaptive concurrency, paired mesh-VPN WAN transport, desktop delivery launcher and TLS loopback benchmark (implemented; final validation pending). Native WAN discovery, hard rate limiting, authorized graphical game integration and real network benchmarks remain planned.
 
 See [security policy](SECURITY.md) and [architecture](docs/architecture.md). Proposed project license: Apache-2.0; formal license file and dependency review are pending. Do not assume commercial game redistribution rights.
