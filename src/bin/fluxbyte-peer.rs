@@ -3,7 +3,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use fluxbyte::delivery::{Cache, HttpsSource, Selection};
 use fluxbyte::parallel::{Source, SourcePool, DEFAULT_WORKERS};
-use fluxbyte::peer::{PeerServer, PeerSource, ShareToken};
+use fluxbyte::peer::{PeerServer, PeerSource, ShareToken, overlay_ip};
 use fluxbyte::discovery::{Advertiser, Lan, discover};
 use fluxbyte::{VerifiedManifest, MAX_MANIFEST};
 use std::fs::File;
@@ -12,7 +12,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-const USAGE: &str = "fluxbyte-peer serve --authorized-content MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE BIND CERT_PEM KEY_PEM TOKEN_FILE UPLOAD_BYTES MAX_CONNECTIONS [--discover PREFIX]\nfluxbyte-peer discover LOCAL_IPV4 PREFIX\nfluxbyte-peer fetch startup|all MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES [--workers N] [--peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE]... [HTTPS_ORIGIN ...]";
+const USAGE: &str = "fluxbyte-peer serve --authorized-content MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE BIND CERT_PEM KEY_PEM TOKEN_FILE UPLOAD_BYTES MAX_CONNECTIONS [--discover PREFIX | --overlay RECIPIENT_IP]\nfluxbyte-peer discover LOCAL_IPV4 PREFIX\nfluxbyte-peer fetch startup|all MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES [--overlay] [--workers N] [--peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE | --overlay-peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE]... [HTTPS_ORIGIN ...]";
 
 fn decode<const N: usize>(s: &str) -> Result<[u8; N], io::Error> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid hex");
@@ -36,11 +36,13 @@ fn token(path: &str) -> Result<ShareToken, Box<dyn std::error::Error>> {
     value.copy_from_slice(&bytes);
     Ok(ShareToken::new(*value)?)
 }
-fn peer_source(a: &[String]) -> Result<PeerSource, Box<dyn std::error::Error>> {
+fn peer_source(a: &[String], overlay: bool) -> Result<PeerSource, Box<dyn std::error::Error>> {
     let mut roots = rustls_pemfile::certs(&mut Cursor::new(read_limited(&a[2], 64 * 1024)?))
         .collect::<Result<Vec<_>, _>>()?;
     if roots.len() != 1 { return Err("exactly one independently trusted peer certificate required".into()); }
-    Ok(PeerSource::new(a[0].parse()?, &a[1], roots.remove(0), token(&a[3])?)?)
+    let addr = a[0].parse()?;
+    let token = token(&a[3])?;
+    Ok(if overlay { PeerSource::new_overlay(addr, &a[1], roots.remove(0), token)? } else { PeerSource::new(addr, &a[1], roots.remove(0), token)? })
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -57,10 +59,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         &Signature::from_bytes(&decode::<64>(&a[3])?),
         &VerifyingKey::from_bytes(&decode::<32>(&a[4])?)?, &a[5], a[6].parse()?)?;
     let cache = Cache::open(Path::new(&a[7]))?;
-    if a[0] == "serve" && a[1] == "--authorized-content" && (a.len() == 14 || (a.len() == 16 && a[14] == "--discover")) {
+    if a[0] == "serve" && a[1] == "--authorized-content" && (a.len() == 14 || (a.len() == 16 && matches!(a[14].as_str(), "--discover" | "--overlay"))) {
         let addr: std::net::SocketAddr = a[8].parse()?;
-        // Check before binding, even briefly.
-        if !matches!(addr.ip(), std::net::IpAddr::V4(v) if v.is_private() || v.is_loopback()) || addr.port() == 0 {
+        let recipient: Option<std::net::IpAddr> = if a.get(14).map(String::as_str) == Some("--overlay") { Some(a[15].parse()?) } else { None };
+        let permitted = match recipient {
+            Some(ip) => overlay_ip(addr.ip()) && overlay_ip(ip) && ip != addr.ip(),
+            None => matches!(addr.ip(), std::net::IpAddr::V4(v) if v.is_private() || v.is_loopback()),
+        };
+        if !permitted || addr.port() == 0 {
             return Err("bind to an explicit private IPv4 or loopback address".into());
         }
         let certs = rustls_pemfile::certs(&mut Cursor::new(read_limited(&a[9], 64 * 1024)?))
@@ -72,14 +78,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let listener = TcpListener::bind(addr)?;
         let max_connections: u32 = a[13].parse()?;
         if !(1..=100_000).contains(&max_connections) { return Err("invalid connection allowance".into()); }
-        let advertisement = if a.len() == 16 {
+        let advertisement = if a.get(14).map(String::as_str) == Some("--discover") {
             let std::net::IpAddr::V4(ip) = addr.ip() else { return Err("IPv4 required".into()); };
             let lan = Lan::new(ip, a[15].parse()?)?;
             Some(Advertiser::start(lan, &listener)?)
         } else { None };
         println!("Opt-in private peer session listening on {addr}; Ctrl-C to stop.");
         if advertisement.is_some() { println!("LAN discovery enabled; endpoint hints are unauthenticated."); }
-        let result = server.serve(listener, max_connections);
+        let result = match recipient {
+            Some(ip) => server.serve_overlay(listener, max_connections, ip),
+            None => server.serve(listener, max_connections),
+        };
         drop(advertisement);
         result?;
         println!("Session ended; {} payload bytes of allowance unused.", server.remaining_bytes());
@@ -87,20 +96,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let selection = match a[1].as_str() {
             "startup" => Selection::Startup, "all" => Selection::All, _ => return Err(USAGE.into()),
         };
-        let mut sources: Vec<Source> = vec![Box::new(peer_source(&a[8..12])?)];
+        let overlay = a.get(13).map(String::as_str) == Some("--overlay");
+        let mut sources: Vec<Source> = vec![Box::new(peer_source(&a[8..12], overlay)?)];
         let mut workers = DEFAULT_WORKERS;
         let mut explicit_workers = false;
-        let mut i = 13;
+        let mut i = if overlay { 14 } else { 13 };
         while i < a.len() {
             if a[i] == "--workers" {
                 if explicit_workers { return Err("duplicate --workers".into()); }
                 workers = a.get(i+1).ok_or("missing worker count")?.parse()?;
                 explicit_workers = true;
                 i += 2;
-            } else if a[i] == "--peer" {
+            } else if matches!(a[i].as_str(), "--peer" | "--overlay-peer") {
                 let args = a.get(i+1..i+5).ok_or("missing peer address/name/trust/token")?;
                 if sources.len() >= 16 { return Err("too many sources".into()); }
-                sources.push(Box::new(peer_source(args)?));
+                sources.push(Box::new(peer_source(args, a[i] == "--overlay-peer")?));
                 i += 5;
             } else {
                 if sources.len() >= 16 { return Err("too many sources".into()); }
