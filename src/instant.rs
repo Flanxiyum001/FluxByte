@@ -266,7 +266,7 @@ pub struct Session {
 impl Session {
     pub fn progress(&self) -> Progress { self.shared.lock().unwrap().progress.clone() }
 
-    /// Returns None while missing data is queued at the front of the next-chunk
+    /// Returns None while missing data is queued ahead of normal background work in the next-chunk
     /// scheduler. No network operation occurs on the caller's thread. Local
     /// reads/hash verification are synchronous; do not call with large assets
     /// from a frame-critical thread. Never returns partial or unverified bytes.
@@ -274,7 +274,12 @@ impl Session {
         let (ready, missing) = self.catalog.read(id)?;
         if ready.is_some() { return Ok(ready); }
         let mut s = self.shared.lock().unwrap();
-        if s.progress.phase != Phase::Running || s.stop { return Err(InstantError::Background); }
+        if s.progress.phase != Phase::Running || s.stop {
+            // A final chunk may have arrived between the first cache read
+            // and the progress lock. Recheck before reporting terminal failure.
+            drop(s);
+            return self.catalog.read(id)?.0.map(Some).ok_or(InstantError::Background);
+        }
         let existing: HashSet<_> = s.pending.iter().cloned().collect();
         let needed: HashSet<_> = missing.iter().filter(|h| !existing.contains(*h)).cloned().collect();
         if needed.len() > MAX_PENDING.saturating_sub(s.pending.len()) {
