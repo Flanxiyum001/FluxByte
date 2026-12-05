@@ -591,8 +591,17 @@ mod tests {
     }
     #[test]
     fn demand_precedes_prediction_at_next_batch() {
+        struct Logged { data:HashMap<String,Vec<u8>>, log:Arc<Mutex<Vec<String>>> }
+        impl ChunkSource for Logged {
+            fn fetch(&self,c:&Chunk)->Result<Vec<u8>,DeliveryError>{
+                self.log.lock().unwrap().push(c.hash.clone());
+                self.data.get(&c.hash).cloned().ok_or(DeliveryError::Response)
+            }
+        }
         let f=fixture(|_|{}); let tmp=tempfile::tempdir().unwrap();
-        let mut p=prepare(f,Cache::open(tmp.path()).unwrap(),u64::MAX,false).unwrap();
+        let log=Arc::new(Mutex::new(vec![]));
+        let mut p=Prepared::prepare(&f.manifest,Cache::open(tmp.path()).unwrap(),
+            vec![Box::new(Logged{data:f.data,log:log.clone()})],&f.index,u64::MAX).unwrap();
         p.enable_prediction(10).unwrap();
         p.seed_transition("boot","b").unwrap();
         p.observe_asset("boot").unwrap();
@@ -605,7 +614,7 @@ mod tests {
         assert_eq!(shared.lock().unwrap().prediction.as_ref().unwrap().stats().prioritized_bytes,5);
         assert!(p.catalog.cache.read(&chunk(b"alpha",false)).unwrap().is_some());
         assert!(p.catalog.cache.read(&chunk(b"bravo",false)).unwrap().is_some());
-        assert_ne!(demand,guess);
+        assert_eq!(&log.lock().unwrap()[2..],&[demand,guess]);
     }
 
 }

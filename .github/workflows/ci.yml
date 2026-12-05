@@ -85,7 +85,11 @@ jobs:
           cargo +stable build --features windows-winfsp --bin fluxbyte-winfsp
           $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
           $drive = 'R:'
-          if (Test-Path "$drive\") { throw 'Test drive occupied' }
+          $root = "$drive\"
+          # Use direct Win32-backed .NET IO: PowerShell's FileSystem provider
+          # may not refresh its drive table for a dynamically mounted letter.
+          $assets = "$drive\assets"
+          if ([IO.Directory]::Exists($root) -or ([IO.DriveInfo]::GetDrives().Name -contains $root)) { throw 'Test drive occupied' }
           $p = [System.Diagnostics.Process]::new()
           $p.StartInfo.FileName = (Resolve-Path 'target/debug/fluxbyte-winfsp.exe').Path
           $p.StartInfo.Arguments = "demo $drive $sid"
@@ -93,21 +97,37 @@ jobs:
           $p.StartInfo.RedirectStandardInput = $true
           try {
             if (-not $p.Start()) { throw 'Unable to start demo' }
-            for ($i=0; $i -lt 50 -and -not (Test-Path "$drive\assets"); $i++) {
-              if ($p.HasExited) { throw 'Demo terminated before mounting' }
+            $ready = $false
+            $lastError = ''
+            for ($i=0; $i -lt 50; $i++) {
+              if ($p.HasExited) { throw "Demo terminated before mounting (exit $($p.ExitCode))" }
+              try {
+                $entries = [IO.Directory]::GetFileSystemEntries($root)
+                if ([IO.Directory]::Exists($assets) -and ($entries -contains $assets)) {
+                  $ready = $true
+                  break
+                }
+                $lastError = 'Root enumerated but assets directory absent'
+              } catch { $lastError = $_.Exception.ToString() }
               Start-Sleep -Milliseconds 200
             }
-            if (-not (Test-Path "$drive\assets")) { throw 'Mount did not appear' }
-            if ((Get-Content "$drive\ASSETS\HELLO.TXT" -Raw).Trim() -ne 'Hello from FluxByte!') { throw 'Read mismatch' }
-            if ((Get-Item "$drive\assets\deferred.bin").Length -ne 4194304) { throw 'Size mismatch' }
-            $stream = [System.IO.File]::OpenRead("$drive\assets\deferred.bin")
+            if (-not $ready) {
+              Write-Host ("Visible drives: " + ([IO.DriveInfo]::GetDrives().Name -join ', '))
+              throw "Mounted drive inaccessible through native file APIs: $lastError"
+            }
+            if ([IO.File]::ReadAllText("$drive\ASSETS\HELLO.TXT").Trim() -ne 'Hello from FluxByte!') { throw 'Read mismatch' }
+            if ([IO.FileInfo]::new("$drive\assets\deferred.bin").Length -ne 4194304) { throw 'Size mismatch' }
+            $stream = [IO.File]::OpenRead("$drive\assets\deferred.bin")
             try { if ($stream.ReadByte() -ne 88) { throw 'Deferred byte mismatch' } } finally { $stream.Dispose() }
             $denied = $false
-            try { [System.IO.File]::WriteAllText("$drive\assets\new.txt",'forbidden') } catch { $denied = $true }
-            if (-not $denied) { throw 'Unexpected write success' }
+            try { [IO.File]::WriteAllText("$drive\assets\new.txt",'forbidden') }
+            catch [UnauthorizedAccessException] { $denied = $true }
+            catch [IO.IOException] { $denied = $true }
+            if (-not $denied -or [IO.File]::Exists("$drive\assets\new.txt")) { throw 'Unexpected write success' }
+            if ([IO.File]::ReadAllText("$drive\assets\hello.txt").Trim() -ne 'Hello from FluxByte!') { throw 'Read failed after write denial' }
             $p.StandardInput.WriteLine()
             if (-not $p.WaitForExit(15000)) { throw 'Unmount timed out' }
-            if ($p.ExitCode -ne 0 -or (Test-Path "$drive\")) { throw 'Unmount failed' }
+            if ($p.ExitCode -ne 0 -or [IO.Directory]::Exists($root) -or ([IO.DriveInfo]::GetDrives().Name -contains $root)) { throw 'Unmount failed' }
           } finally {
             if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
             $p.Dispose()
