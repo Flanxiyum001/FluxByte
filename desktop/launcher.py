@@ -3,8 +3,6 @@ import pathlib
 import subprocess
 import queue
 import threading
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
 
 FIELDS = (
     ("binary", "Trusted FluxByte executable"), ("manifest", "Signed manifest"),
@@ -141,6 +139,8 @@ class Launcher:
             self.root.destroy()
 
 if __name__ == "__main__":
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
     root = tk.Tk()
     Launcher(root)
     root.mainloop()
