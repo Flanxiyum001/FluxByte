@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! Experimental offline delivery primitives. No game execution or networking.
+//! Experimental verified delivery primitives. No game execution.
+pub mod delivery;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -213,9 +214,8 @@ mod tests {
 
     #[test]
     fn fallback_skips_corrupt_source() {
-        let root = std::env::temp_dir().join(format!("fluxbyte-test-{}", std::process::id()));
-        // No reuse of a pre-existing directory.
-        std::fs::create_dir(&root).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let a = root.join("a");
         let b = root.join("b");
         std::fs::create_dir(&a).unwrap();
@@ -225,7 +225,6 @@ mod tests {
         std::fs::write(b.join(&c.hash), b"boot").unwrap();
         let result = read_from_sources(&c, &[&a, &b]);
         let fail = read_from_sources(&c, &[&a]);
-        std::fs::remove_dir_all(root).unwrap();
         assert_eq!(result.unwrap(), b"boot");
         assert!(fail.is_err());
     }
