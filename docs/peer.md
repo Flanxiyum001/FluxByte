@@ -38,11 +38,11 @@ Allow UDP 47771 only on the intended private interface and subnet if required by
 cargo run --bin fluxbyte-peer -- fetch startup MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES
 ```
 
-Replace startup with all to fetch remaining chunks, reusing the verified cache. Append approved HTTPS origin URLs to fall back when the peer cannot serve a chunk. TRUST_PEM contains exactly one independently trusted peer certificate/anchor. All placeholders are templates; no default certificate, token or remote endpoint is shipped.
+Replace startup with all to fetch remaining chunks, reusing the verified cache. Append approved HTTPS origin URLs or repeat `--peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE` for additional independently paired peers. The bounded source pool distributes different chunks across configured sources and falls back on failure; use `--workers N` to set concurrency. TRUST_PEM contains exactly one independently trusted peer certificate/anchor. All placeholders are templates; no default certificate, token or remote endpoint is shipped.
 
 ## Security and limits
 
-Only hashes in the selected verified manifest can be served. The server rechecks its cached data before sharing; the client independently verifies the received payload. Certificate validation and token checking are mandatory. Connections and chunks have bounded sizes and deadlines. Session allowance and connection limits are not bandwidth throttling or an entitlement system. Sequential connections mean an unresponsive client can delay others. No public discovery, WAN traversal, simultaneous downloading, installed-game scanning, game execution or anti-cheat integration. An independent security audit and real two-machine LAN benchmark are required before release.
+Only hashes in the selected verified manifest can be served. The server rechecks its cached data before sharing; the client independently verifies the received payload. Certificate validation and token checking are mandatory. Connections and chunks have bounded sizes and deadlines. Session allowance and connection limits are not bandwidth throttling or an entitlement system. Sequential connections mean an unresponsive client can delay others. No public discovery, WAN traversal, installed-game scanning, game execution or anti-cheat integration. An independent security audit and real two-machine LAN benchmark are required before release.
 
 Loopback TLS integration tests exercise successful transfer, incorrect token, unknown chunk, incorrect certificate, session budget and alternate source fallback. Run cargo test --all-targets.
 

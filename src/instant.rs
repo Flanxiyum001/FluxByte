@@ -1,7 +1,8 @@
 //! Publisher-integrated progressive asset loading. No process injection,
 //! executable loading, filesystem mounting, or arbitrary path access.
-use crate::{valid_hash, verify_chunk, Chunk, VerifiedManifest};
-use crate::delivery::{deliver, Cache, ChunkSource, DeliveryError, Selection, MAX_SOURCES, ATTEMPTS_PER_SOURCE};
+use crate::{valid_hash, Chunk, VerifiedManifest};
+use crate::delivery::{Cache, DeliveryError, Selection};
+use crate::parallel::{Source, SourcePool, DEFAULT_WORKERS};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -144,14 +145,13 @@ struct Shared {
     stop: bool,
 }
 
-type Source = Box<dyn ChunkSource + Send>;
 
 /// A verified startup subset. The host application may start rendering from
 /// this state before launching the background delivery worker.
 pub struct Prepared {
     catalog: Catalog,
     remaining: Vec<Chunk>,
-    sources: Vec<Source>,
+    pool: SourcePool,
     progress: Progress,
     budget: u64,
 }
@@ -163,14 +163,20 @@ impl Prepared {
     pub fn prepare(manifest: &VerifiedManifest, cache: Cache, sources: Vec<Source>,
         index_hash: &str, max_missing_bytes: u64) -> Result<Self, InstantError>
     {
+        Self::prepare_with_workers(manifest, cache, sources, index_hash, max_missing_bytes, DEFAULT_WORKERS)
+    }
+
+    pub fn prepare_with_workers(manifest: &VerifiedManifest, cache: Cache, sources: Vec<Source>,
+        index_hash: &str, max_missing_bytes: u64, workers: usize) -> Result<Self, InstantError>
+    {
         if !manifest.plan().iter().any(|c| c.hash == index_hash && c.startup && c.size as usize <= MAX_INDEX) {
             return Err(InstantError::Index("missing bounded startup index"));
         }
-        let refs: Vec<&dyn ChunkSource> = sources.iter().map(|s| s.as_ref() as &dyn ChunkSource).collect();
-        let report = deliver(manifest, &cache, &refs, Selection::Startup, max_missing_bytes)?;
+        let mut pool = SourcePool::new(sources, workers)?;
+        let report = pool.deliver(manifest, &cache, Selection::Startup, max_missing_bytes)?.delivery;
         let catalog = Catalog::load(manifest, Arc::new(cache), index_hash)?;
         let remaining = manifest.plan().into_iter().filter(|c| !c.startup).cloned().collect();
-        Ok(Self { catalog, remaining, sources, budget: max_missing_bytes,
+        Ok(Self { catalog, remaining, pool, budget: max_missing_bytes,
             progress: Progress { phase: Phase::Running, verified_bytes: report.verified_bytes,
                 stored_bytes: report.stored_bytes, total_bytes: manifest.total_bytes(), error: None } })
     }
@@ -189,11 +195,11 @@ impl Prepared {
         let state = Arc::clone(&shared);
         let cache = Arc::clone(&self.catalog.cache);
         let chunks = self.remaining;
-        let sources = self.sources;
+        let pool = self.pool;
         let budget = self.budget;
         let worker = thread::Builder::new().name("fluxbyte-instant".into()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_worker(&state, &cache, chunks, &sources, budget)
+                run_worker(&state, &cache, chunks, &pool, budget)
             }));
             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             match result {
@@ -206,54 +212,45 @@ impl Prepared {
     }
 }
 
-fn run_worker(state: &Mutex<Shared>, cache: &Cache, chunks: Vec<Chunk>, sources: &[Source], budget: u64)
+fn run_worker(state: &Mutex<Shared>, cache: &Cache, chunks: Vec<Chunk>, pool: &SourcePool, budget: u64)
     -> Result<(), DeliveryError>
 {
-    if sources.len() > MAX_SOURCES { return Err(DeliveryError::SourceCount); }
     let mut remaining: HashMap<_, _> = chunks.iter().map(|c| (c.hash.clone(), c.clone())).collect();
     let mut order: VecDeque<_> = chunks.into_iter().map(|c| c.hash).collect();
+    let mut offset = 0usize;
     loop {
-        let selected = {
+        let (batch, allowance) = {
             let mut s = state.lock().unwrap();
             if s.stop { return Ok(()); }
-            let mut next = None;
-            while let Some(hash) = s.pending.pop_front() {
-                if remaining.contains_key(&hash) { next = Some(hash); break; }
-            }
-            if next.is_none() {
-                while let Some(hash) = order.pop_front() {
-                    if remaining.contains_key(&hash) { next = Some(hash); break; }
-                }
-            }
-            next
-        };
-        let Some(hash) = selected else { return Ok(()); };
-        let chunk = remaining.remove(&hash).expect("selected remaining chunk");
-        let size = u64::from(chunk.size);
-        let mut stored = 0;
-        if cache.read(&chunk)?.is_none() {
-            if size > budget.saturating_sub(state.lock().unwrap().progress.stored_bytes) {
-                return Err(DeliveryError::Budget);
-            }
-            let mut verified = None;
-            'sources: for source in sources {
-                for _ in 0..ATTEMPTS_PER_SOURCE {
-                    if state.lock().unwrap().stop { return Ok(()); }
-                    if let Ok(bytes) = source.fetch(&chunk) {
-                        if verify_chunk(&chunk, &bytes).is_ok() {
-                            verified = Some(bytes);
-                            break 'sources;
-                        }
+            let mut batch = Vec::new();
+            while batch.len() < pool.width() {
+                let next = loop {
+                    if let Some(hash) = s.pending.pop_front() {
+                        if remaining.contains_key(&hash) { break Some(hash); }
+                    } else {
+                        break loop {
+                            match order.pop_front() {
+                                Some(hash) if remaining.contains_key(&hash) => break Some(hash),
+                                Some(_) => continue,
+                                None => break None,
+                            }
+                        };
                     }
+                };
+                match next {
+                    Some(hash) => batch.push(remaining.remove(&hash).expect("selected remaining chunk")),
+                    None => break,
                 }
             }
-            let bytes = verified.ok_or_else(|| DeliveryError::Unavailable(chunk.hash.clone()))?;
-            cache.store(&chunk, &bytes)?;
-            stored = size;
-        }
+            (batch, budget.saturating_sub(s.progress.stored_bytes))
+        };
+        if batch.is_empty() { return Ok(()); }
+        let outcome = pool.batch(cache, &batch, allowance, offset, &|| state.lock().unwrap().stop);
+        offset = offset.wrapping_add(batch.len());
         let mut s = state.lock().unwrap();
-        s.progress.verified_bytes += size;
-        s.progress.stored_bytes += stored;
+        s.progress.verified_bytes += outcome.report.delivery.verified_bytes;
+        s.progress.stored_bytes += outcome.report.delivery.stored_bytes;
+        if let Some(error) = outcome.error { return Err(error); }
     }
 }
 
@@ -266,7 +263,7 @@ pub struct Session {
 impl Session {
     pub fn progress(&self) -> Progress { self.shared.lock().unwrap().progress.clone() }
 
-    /// Returns None while missing data is queued ahead of normal background work in the next-chunk
+    /// Returns None while missing data is queued ahead of normal background work in the next-batch
     /// scheduler. No network operation occurs on the caller's thread. Local
     /// reads/hash verification are synchronous; do not call with large assets
     /// from a frame-critical thread. Never returns partial or unverified bytes.
@@ -292,8 +289,8 @@ impl Session {
         Ok(None)
     }
 
-    /// Signals cancellation between source attempts/chunks. Joining can wait
-    /// for the current bounded source operation; custom sources must honor
+    /// Signals cancellation between source attempts/batches. Joining can wait
+    /// for current bounded source operations; custom sources must honor
     /// their own timeouts. Verified cache entries survive cancellation.
     pub fn cancel(&self) { self.shared.lock().unwrap().stop = true; }
 
@@ -314,6 +311,7 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use crate::Manifest;
+    use crate::delivery::ChunkSource;
     use ed25519_dalek::{Signer, SigningKey};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::Duration;

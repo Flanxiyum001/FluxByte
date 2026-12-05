@@ -32,6 +32,10 @@ pub enum DeliveryError {
     Peer,
     #[error("no usable source for chunk {0}")]
     Unavailable(String),
+    #[error("worker count must be between 1 and 8")]
+    WorkerCount,
+    #[error("transfer worker failed")]
+    WorkerFailed,
     #[error("too many sources")]
     SourceCount,
     #[error("manifest has no startup chunks")]

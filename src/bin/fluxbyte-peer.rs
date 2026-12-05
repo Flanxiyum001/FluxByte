@@ -1,7 +1,8 @@
 //! Opt-in experimental LAN transfer CLI. Only authorized packages.
 #![forbid(unsafe_code)]
 use ed25519_dalek::{Signature, VerifyingKey};
-use fluxbyte::delivery::{deliver, Cache, ChunkSource, HttpsSource, Selection};
+use fluxbyte::delivery::{Cache, HttpsSource, Selection};
+use fluxbyte::parallel::{Source, SourcePool, DEFAULT_WORKERS};
 use fluxbyte::peer::{PeerServer, PeerSource, ShareToken};
 use fluxbyte::discovery::{Advertiser, Lan, discover};
 use fluxbyte::{VerifiedManifest, MAX_MANIFEST};
@@ -11,7 +12,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-const USAGE: &str = "fluxbyte-peer serve --authorized-content MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE BIND CERT_PEM KEY_PEM TOKEN_FILE UPLOAD_BYTES MAX_CONNECTIONS [--discover PREFIX]\nfluxbyte-peer discover LOCAL_IPV4 PREFIX\nfluxbyte-peer fetch startup|all MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES [HTTPS_ORIGIN ...]";
+const USAGE: &str = "fluxbyte-peer serve --authorized-content MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE BIND CERT_PEM KEY_PEM TOKEN_FILE UPLOAD_BYTES MAX_CONNECTIONS [--discover PREFIX]\nfluxbyte-peer discover LOCAL_IPV4 PREFIX\nfluxbyte-peer fetch startup|all MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES [--workers N] [--peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE]... [HTTPS_ORIGIN ...]";
 
 fn decode<const N: usize>(s: &str) -> Result<[u8; N], io::Error> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid hex");
@@ -34,6 +35,12 @@ fn token(path: &str) -> Result<ShareToken, Box<dyn std::error::Error>> {
     if bytes.len() != 32 { return Err("token file must contain exactly 32 random raw bytes".into()); }
     value.copy_from_slice(&bytes);
     Ok(ShareToken::new(*value)?)
+}
+fn peer_source(a: &[String]) -> Result<PeerSource, Box<dyn std::error::Error>> {
+    let mut roots = rustls_pemfile::certs(&mut Cursor::new(read_limited(&a[2], 64 * 1024)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    if roots.len() != 1 { return Err("exactly one independently trusted peer certificate required".into()); }
+    Ok(PeerSource::new(a[0].parse()?, &a[1], roots.remove(0), token(&a[3])?)?)
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -76,18 +83,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         drop(advertisement);
         result?;
         println!("Session ended; {} payload bytes of allowance unused.", server.remaining_bytes());
-    } else if a[0] == "fetch" && a.len() <= 28 {
+    } else if a[0] == "fetch" && a.len() <= 90 {
         let selection = match a[1].as_str() {
             "startup" => Selection::Startup, "all" => Selection::All, _ => return Err(USAGE.into()),
         };
-        let mut roots = rustls_pemfile::certs(&mut Cursor::new(read_limited(&a[10], 64 * 1024)?))
-            .collect::<Result<Vec<_>, _>>()?;
-        if roots.len() != 1 { return Err("exactly one independently trusted peer certificate required".into()); }
-        let peer = PeerSource::new(a[8].parse()?, &a[9], roots.remove(0), token(&a[11])?)?;
-        let origins = a[13..].iter().map(|s| HttpsSource::new(s)).collect::<Result<Vec<_>, _>>()?;
-        let mut sources: Vec<&dyn ChunkSource> = vec![&peer];
-        sources.extend(origins.iter().map(|o| o as &dyn ChunkSource));
-        let report = deliver(&m, &cache, &sources, selection, a[12].parse()?)?;
+        let mut sources: Vec<Source> = vec![Box::new(peer_source(&a[8..12])?)];
+        let mut workers = DEFAULT_WORKERS;
+        let mut explicit_workers = false;
+        let mut i = 13;
+        while i < a.len() {
+            if a[i] == "--workers" {
+                if explicit_workers { return Err("duplicate --workers".into()); }
+                workers = a.get(i+1).ok_or("missing worker count")?.parse()?;
+                explicit_workers = true;
+                i += 2;
+            } else if a[i] == "--peer" {
+                let args = a.get(i+1..i+5).ok_or("missing peer address/name/trust/token")?;
+                if sources.len() >= 16 { return Err("too many sources".into()); }
+                sources.push(Box::new(peer_source(args)?));
+                i += 5;
+            } else {
+                if sources.len() >= 16 { return Err("too many sources".into()); }
+                sources.push(Box::new(HttpsSource::new(&a[i])?));
+                i += 1;
+            }
+        }
+        let mut pool = SourcePool::new(sources, workers)?;
+        let result = pool.deliver(&m, &cache, selection, a[12].parse()?)?;
+        for (i, bytes) in result.source_bytes.iter().enumerate() { println!("Source {}: {} stored bytes", i+1, bytes); }
+        let report = result.delivery;
         println!("Verified {} bytes; reused {} cached bytes; stored {} new bytes.",
             report.verified_bytes, report.cache_hit_bytes, report.stored_bytes);
     } else { return Err(USAGE.into()); }

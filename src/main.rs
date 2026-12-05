@@ -1,7 +1,8 @@
 //! Minimal explicit CLI for publisher-authorized chunk retrieval.
 #![forbid(unsafe_code)]
 use ed25519_dalek::{Signature, VerifyingKey};
-use fluxbyte::delivery::{deliver, Cache, ChunkSource, HttpsSource, Selection};
+use fluxbyte::delivery::{Cache, HttpsSource, Selection};
+use fluxbyte::parallel::{Source, SourcePool, DEFAULT_WORKERS};
 use fluxbyte::{VerifiedManifest, MAX_MANIFEST};
 use std::fs::File;
 use std::io::{self, Read};
@@ -19,8 +20,8 @@ fn decode<const N: usize>(s: &str) -> Result<[u8; N], io::Error> {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() < 8 || args.len() > 24 {
-        return Err("usage: fluxbyte <startup|all> <manifest.json> <signature-hex> <trusted-public-key-hex> <expected-package> <min-version> <private-existing-cache-dir> <max-missing-bytes> [https-origin ...]".into());
+    if args.len() < 8 || args.len() > 26 {
+        return Err("usage: fluxbyte <startup|all> <manifest.json> <signature-hex> <trusted-public-key-hex> <expected-package> <min-version> <private-existing-cache-dir> <max-missing-bytes> [--workers N] [https-origin ...]".into());
     }
     let selection = match args[0].as_str() {
         "startup" => Selection::Startup,
@@ -34,9 +35,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = VerifiedManifest::verify(&bytes, &signature, &key, &args[4], args[5].parse()?)?;
     let cache = Cache::open(Path::new(&args[6]))?;
     let budget = args[7].parse()?;
-    let origins = args[8..].iter().map(|s| HttpsSource::new(s)).collect::<Result<Vec<_>, _>>()?;
-    let sources: Vec<&dyn ChunkSource> = origins.iter().map(|s| s as &dyn ChunkSource).collect();
-    let report = deliver(&manifest, &cache, &sources, selection, budget)?;
+    let (workers, origins) = if args.get(8).map(String::as_str) == Some("--workers") {
+        (args.get(9).ok_or("missing worker count")?.parse()?, &args[10..])
+    } else { (DEFAULT_WORKERS, &args[8..]) };
+    let sources: Vec<Source> = origins.iter().map(|s| HttpsSource::new(s).map(|o| Box::new(o) as Source)).collect::<Result<_, _>>()?;
+    let mut pool = SourcePool::new(sources, workers)?;
+    let result = pool.deliver(&manifest, &cache, selection, budget)?;
+    for (i, bytes) in result.source_bytes.iter().enumerate() { println!("Source {}: {} stored bytes", i+1, bytes); }
+    let report = result.delivery;
     println!("Verified {} chunks, {} bytes; cache hits {} bytes; newly stored {} bytes.",
         report.verified_chunks, report.verified_bytes, report.cache_hit_bytes, report.stored_bytes);
     Ok(())
