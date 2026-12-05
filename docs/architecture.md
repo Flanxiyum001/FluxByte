@@ -20,6 +20,8 @@ The portable VFS authenticates a separate FileIndex startup chunk selected by tr
 
 The optional Windows WinFsp adapter reuses the same portable VFS and serialized read path. Its Windows namespace is separately validated for reserved device names, trailing dots and ASCII case-fold collisions before mount. It exposes an explicit drive letter, read-only volume metadata and per-account read/traverse ACLs, with no file execute rights, named streams or reparse points. Directory enumeration uses stable case-insensitive order and continuation markers. The MIT-licensed winfsp_wrs wrapper is pinned; the driver is an external prerequisite. Actual Windows ACL/mount behavior remains a release gate.
 
+The optional Instant Play predictor learns distinct consecutive logical asset transitions in a bounded session-local frequency model. Explicit publisher hints can seed known transitions. It ranks two successors, replaces stale predicted chunk queues, and conservatively caps prioritized bytes; the scheduler selects demand first, predicted chunks second and ordinary work last. Only authenticated catalog references are used. No extra transfer inventory, telemetry, persistent training, or OS mount prediction is introduced.
+
 ## Threats and release gates
 
 | Threat | Current control | Remaining release gate |

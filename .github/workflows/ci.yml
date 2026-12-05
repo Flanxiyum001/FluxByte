@@ -20,6 +20,7 @@ jobs:
       - run: cargo +stable test --all-targets
       - run: cargo +stable run --example startup
       - run: cargo +stable run --example instant_play -- --scripted
+      - run: cargo +stable run --example instant_play -- --scripted --predictive
       - name: Compile and test Linux FUSE adapter
         if: runner.os == 'Linux'
         run: cargo +stable test --all-targets --features linux-fuse

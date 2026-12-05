@@ -3,6 +3,7 @@
 use crate::{valid_hash, Chunk, VerifiedManifest};
 use crate::delivery::{Cache, DeliveryError, Selection};
 use crate::parallel::{Source, SourcePool, DEFAULT_WORKERS};
+use crate::predict::Predictor;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,8 @@ const MAX_ASSETS: usize = 4096;
 const MAX_ASSET_CHUNKS: usize = 256;
 const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PENDING: usize = 1024;
+const MAX_PREDICTED: usize = 256;
+pub const MAX_PREDICTION_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum InstantError {
@@ -27,6 +30,8 @@ pub enum InstantError {
     Unknown,
     #[error("asset demand queue full; retry later")]
     QueueFull,
+    #[error("prediction is disabled or its allowance is invalid")]
+    Prediction,
     #[error("background delivery stopped or failed")]
     Background,
 }
@@ -140,9 +145,62 @@ pub struct Progress {
 }
 
 struct Shared {
+    prediction: Option<Prediction>,
     progress: Progress,
     pending: VecDeque<String>,
     stop: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PredictionStats {
+    pub learned_edges: usize,
+    pub queued_chunks: usize,
+    /// Conservative logical bytes selected by prediction, including cache hits.
+    /// This is not wire traffic, downloaded bytes or a prediction accuracy metric.
+    pub prioritized_bytes: u64,
+    pub priority_limit: u64,
+}
+
+struct Prediction {
+    model: Predictor,
+    queue: VecDeque<String>,
+    limit: u64,
+    selected: u64,
+}
+
+impl Prediction {
+    fn new(limit: u64) -> Self {
+        Self { model: Predictor::default(), queue: VecDeque::new(), limit, selected: 0 }
+    }
+    fn observe(&mut self, catalog: &Catalog, id: &str) {
+        if let Some(next) = self.model.observe(id) {
+            self.queue.clear(); // discard stale guesses after a new access
+            let mut seen = HashSet::new();
+            for asset in next.iter().filter_map(|id| catalog.assets.get(id)) {
+                for c in &asset.chunks {
+                    if !c.startup && seen.insert(c.hash.clone()) && self.queue.len() < MAX_PREDICTED {
+                        self.queue.push_back(c.hash.clone());
+                    }
+                }
+            }
+        }
+    }
+    fn take(&mut self, remaining: &HashMap<String,Chunk>, allowance: u64) -> Option<String> {
+        while let Some(hash) = self.queue.pop_front() {
+            if let Some(c) = remaining.get(&hash) {
+                let bytes = u64::from(c.size);
+                if bytes <= self.limit.saturating_sub(self.selected) && bytes <= allowance {
+                    self.selected += bytes;
+                    return Some(hash);
+                }
+            }
+        }
+        None
+    }
+    fn stats(&self) -> PredictionStats {
+        PredictionStats { learned_edges:self.model.len(), queued_chunks:self.queue.len(),
+            prioritized_bytes:self.selected, priority_limit:self.limit }
+    }
 }
 
 
@@ -150,6 +208,7 @@ struct Shared {
 /// this state before launching the background delivery worker.
 pub struct Prepared {
     catalog: Catalog,
+    prediction: Option<Prediction>,
     remaining: Vec<Chunk>,
     pool: SourcePool,
     progress: Progress,
@@ -176,7 +235,7 @@ impl Prepared {
         let report = pool.deliver(manifest, &cache, Selection::Startup, max_missing_bytes)?.delivery;
         let catalog = Catalog::load(manifest, Arc::new(cache), index_hash)?;
         let remaining = manifest.plan().into_iter().filter(|c| !c.startup).cloned().collect();
-        Ok(Self { catalog, remaining, pool, budget: max_missing_bytes,
+        Ok(Self { catalog, prediction: None, remaining, pool, budget: max_missing_bytes,
             progress: Progress { phase: Phase::Running, verified_bytes: report.verified_bytes,
                 stored_bytes: report.stored_bytes, total_bytes: manifest.total_bytes(), error: None } })
     }
@@ -190,8 +249,32 @@ impl Prepared {
         self.catalog.read(id)?.0.ok_or(InstantError::Index("startup asset unavailable"))
     }
 
+    /// Explicit opt-in. A new configuration resets local prediction history.
+    /// This limits reordered logical bytes, not total background downloads.
+    pub fn enable_prediction(&mut self, priority_bytes:u64) -> Result<(),InstantError> {
+        if !(1..=MAX_PREDICTION_BYTES).contains(&priority_bytes) { return Err(InstantError::Prediction); }
+        self.prediction = Some(Prediction::new(priority_bytes));
+        Ok(())
+    }
+
+    /// Publisher-supplied hint between known, authenticated logical asset IDs.
+    pub fn seed_transition(&mut self, from:&str, to:&str) -> Result<(),InstantError> {
+        if !self.catalog.assets.contains_key(from) || !self.catalog.assets.contains_key(to) {
+            return Err(InstantError::Unknown);
+        }
+        self.prediction.as_mut().ok_or(InstantError::Prediction)?.model.seed(from,to);
+        Ok(())
+    }
+
+    /// Record the initial asset before background scheduling starts.
+    pub fn observe_asset(&mut self, id:&str) -> Result<(),InstantError> {
+        if !self.catalog.assets.contains_key(id) { return Err(InstantError::Unknown); }
+        self.prediction.as_mut().ok_or(InstantError::Prediction)?.observe(&self.catalog,id);
+        Ok(())
+    }
+
     pub fn start(self) -> Result<Session, InstantError> {
-        let shared = Arc::new(Mutex::new(Shared { progress: self.progress, pending: VecDeque::new(), stop: false }));
+        let shared = Arc::new(Mutex::new(Shared { prediction: self.prediction, progress: self.progress, pending: VecDeque::new(), stop: false }));
         let state = Arc::clone(&shared);
         let cache = Arc::clone(&self.catalog.cache);
         let chunks = self.remaining;
@@ -222,12 +305,20 @@ fn run_worker(state: &Mutex<Shared>, cache: &Cache, chunks: Vec<Chunk>, pool: &S
         let (batch, allowance) = {
             let mut s = state.lock().unwrap();
             if s.stop { return Ok(()); }
-            let mut batch = Vec::new();
+            let mut batch: Vec<Chunk> = Vec::new();
+            let allowance = budget.saturating_sub(s.progress.stored_bytes);
+            // Conservatively reserve logical sizes of already selected chunks
+            // when prioritizing guesses. Actual cache-aware budget remains in batch().
+            let mut selected_bytes = 0u64;
             while batch.len() < pool.width() {
                 let next = loop {
                     if let Some(hash) = s.pending.pop_front() {
                         if remaining.contains_key(&hash) { break Some(hash); }
                     } else {
+                        if let Some(hash) = s.prediction.as_mut().and_then(|p|
+                            p.take(&remaining, allowance.saturating_sub(selected_bytes))) {
+                            break Some(hash);
+                        }
                         break loop {
                             match order.pop_front() {
                                 Some(hash) if remaining.contains_key(&hash) => break Some(hash),
@@ -238,11 +329,15 @@ fn run_worker(state: &Mutex<Shared>, cache: &Cache, chunks: Vec<Chunk>, pool: &S
                     }
                 };
                 match next {
-                    Some(hash) => batch.push(remaining.remove(&hash).expect("selected remaining chunk")),
+                    Some(hash) => {
+                        let c = remaining.remove(&hash).expect("selected remaining chunk");
+                        selected_bytes += u64::from(c.size);
+                        batch.push(c);
+                    }
                     None => break,
                 }
             }
-            (batch, budget.saturating_sub(s.progress.stored_bytes))
+            (batch, allowance)
         };
         if batch.is_empty() { return Ok(()); }
         let outcome = pool.batch(cache, &batch, allowance, offset, &|| state.lock().unwrap().stop);
@@ -262,6 +357,11 @@ pub struct Session {
 
 impl Session {
     pub fn progress(&self) -> Progress { self.shared.lock().unwrap().progress.clone() }
+    pub fn prediction_stats(&self) -> Option<PredictionStats> {
+        self.shared.lock().unwrap().prediction.as_ref().map(Prediction::stats)
+    }
+    /// Clear guesses and stop learning without affecting ordinary delivery.
+    pub fn disable_prediction(&self) { self.shared.lock().unwrap().prediction = None; }
 
     /// Returns None while missing data is queued ahead of normal background work in the next-batch
     /// scheduler. No network operation occurs on the caller's thread. Local
@@ -269,7 +369,13 @@ impl Session {
     /// from a frame-critical thread. Never returns partial or unverified bytes.
     pub fn read_asset(&self, id: &str) -> Result<Option<Vec<u8>>, InstantError> {
         let (ready, missing) = self.catalog.read(id)?;
-        if ready.is_some() { return Ok(ready); }
+        if ready.is_some() {
+            let mut s = self.shared.lock().unwrap();
+            if s.progress.phase == Phase::Running && !s.stop {
+                if let Some(p) = &mut s.prediction { p.observe(&self.catalog,id); }
+            }
+            return Ok(ready);
+        }
         let mut s = self.shared.lock().unwrap();
         if s.progress.phase != Phase::Running || s.stop {
             // A final chunk may have arrived between the first cache read
@@ -286,6 +392,7 @@ impl Session {
         for hash in missing {
             if added.insert(hash.clone()) { s.pending.push_back(hash); }
         }
+        if let Some(p) = &mut s.prediction { p.observe(&self.catalog,id); }
         Ok(None)
     }
 
@@ -442,4 +549,63 @@ mod tests {
         assert_eq!(s.wait().phase, Phase::Complete);
         assert_eq!(s.progress().stored_bytes, 0);
     }
+    #[test]
+    fn seeded_prediction_reorders_signed_chunks_and_reports_priority_bytes() {
+        struct Logged { data:HashMap<String,Vec<u8>>, log:Arc<Mutex<Vec<String>>> }
+        impl ChunkSource for Logged {
+            fn fetch(&self,c:&Chunk)->Result<Vec<u8>,DeliveryError>{
+                self.log.lock().unwrap().push(c.hash.clone());
+                self.data.get(&c.hash).cloned().ok_or(DeliveryError::Response)
+            }
+        }
+        let f=fixture(|_|{}); let tmp=tempfile::tempdir().unwrap();
+        let log=Arc::new(Mutex::new(vec![]));
+        let mut p=Prepared::prepare(&f.manifest,Cache::open(tmp.path()).unwrap(),
+            vec![Box::new(Logged{data:f.data,log:log.clone()})],&f.index,u64::MAX).unwrap();
+        p.enable_prediction(5).unwrap();
+        p.seed_transition("boot","b").unwrap();
+        p.observe_asset("boot").unwrap();
+        let mut s=p.start().unwrap();
+        assert_eq!(s.wait().phase,Phase::Complete);
+        let deferred=&log.lock().unwrap()[2..];
+        assert_eq!(deferred,[blake3::hash(b"bravo").to_hex().to_string(),blake3::hash(b"alpha").to_hex().to_string()]);
+        assert_eq!(s.prediction_stats().unwrap().prioritized_bytes,5);
+        assert_eq!(s.read_asset("b").unwrap().unwrap(),b"bravoalpha");
+    }
+    #[test]
+    fn predictions_are_opt_in_and_unknown_ids_fail_closed() {
+        let tmp=tempfile::tempdir().unwrap();
+        let mut p=prepare(fixture(|_|{}),Cache::open(tmp.path()).unwrap(),u64::MAX,false).unwrap();
+        assert!(p.seed_transition("boot","b").is_err());
+        assert!(p.enable_prediction(0).is_err());
+        assert!(p.enable_prediction(MAX_PREDICTION_BYTES+1).is_err());
+        p.enable_prediction(4).unwrap();
+        assert!(p.seed_transition("boot","../secret").is_err());
+        p.seed_transition("boot","b").unwrap();
+        p.observe_asset("boot").unwrap();
+        let mut s=p.start().unwrap();
+        assert_eq!(s.wait().phase,Phase::Complete);
+        assert_eq!(s.prediction_stats().unwrap().prioritized_bytes,0);
+        s.disable_prediction();
+        assert!(s.prediction_stats().is_none());
+    }
+    #[test]
+    fn demand_precedes_prediction_at_next_batch() {
+        let f=fixture(|_|{}); let tmp=tempfile::tempdir().unwrap();
+        let mut p=prepare(f,Cache::open(tmp.path()).unwrap(),u64::MAX,false).unwrap();
+        p.enable_prediction(10).unwrap();
+        p.seed_transition("boot","b").unwrap();
+        p.observe_asset("boot").unwrap();
+        let demand=blake3::hash(b"alpha").to_hex().to_string();
+        let guess=blake3::hash(b"bravo").to_hex().to_string();
+        let shared=Mutex::new(Shared {prediction:p.prediction,progress:p.progress,pending:VecDeque::from([demand.clone()]),stop:false});
+        // Both are available from the synthetic source. Concurrency is one.
+        run_worker(&shared,&p.catalog.cache,p.remaining,&p.pool,p.budget).unwrap();
+        // Only bravo can be prediction-selected: alpha was already demanded.
+        assert_eq!(shared.lock().unwrap().prediction.as_ref().unwrap().stats().prioritized_bytes,5);
+        assert!(p.catalog.cache.read(&chunk(b"alpha",false)).unwrap().is_some());
+        assert!(p.catalog.cache.read(&chunk(b"bravo",false)).unwrap().is_some());
+        assert_ne!(demand,guess);
+    }
+
 }

@@ -21,6 +21,14 @@ Cell Quest is a small native terminal game. Collect energy cells with c, move to
 6. Call read_asset from a loading thread or non-frame-critical code. Some(bytes) is fully verified content; None is pending and queues missing chunks ahead of normal background work. Use a loading screen or retry later. Errors must be handled without inventing asset content.
 7. Monitor progress, handle failure, call cancel or wait as needed. Verified cached chunks remain after interruptions. The same package can be prepared again with the same cache.
 
+## Optional predictive streaming
+
+Before calling start, opt in with Prepared::enable_prediction(priority_bytes), from 1 byte to 64 MiB. Optionally use seed_transition(from,to) for publisher-known logical asset transitions and observe_asset(initial_id) before starting. Both IDs must exist in the authenticated asset catalog. Session::read_asset observes distinct consecutive accesses; polling the same asset does not train the model repeatedly. Session::prediction_stats exposes local edge count, queued chunks and conservative prioritized logical bytes. Session::disable_prediction clears all guesses and history; it does not stop regular delivery.
+
+The model counts transitions, retains at most 512 recently updated edges and chooses up to two successors with at least two observations (publisher hints count as two). A new access replaces stale guesses. The prediction queue holds at most 256 unique deferred chunk hashes. Demand wins at the next batch boundary, then predictions, then normal background order. Predicted bytes are conservatively charged when selected, including cache hits, and also limited by the remaining session budget. The normal verified source pool still enforces actual missing-byte reservations. This is reordering of the existing full background download, not a separate download budget or bandwidth limiter. It cannot preempt active requests, guarantee stall-free gameplay or prevent the normal worker from encountering a failed chunk. No model persistence or telemetry. The VFS mounts still use explicit read-ahead, not automatic prediction.
+
+Try the synthetic scripted demo with cargo run --example instant_play -- --scripted --predictive. Results are not a network benchmark or proof of speedup.
+
 ## Constraints
 
 - Up to 4096 named assets; 256 chunk references and 64 MiB per asset; logical ASCII alphanumeric/underscore/hyphen identifiers only.

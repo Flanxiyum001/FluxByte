@@ -4,6 +4,7 @@ pub mod delivery;
 pub mod peer;
 pub mod discovery;
 pub mod instant;
+mod predict;
 pub mod parallel;
 pub mod vfs;
 pub mod windows_namespace;

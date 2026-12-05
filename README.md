@@ -16,6 +16,7 @@ Experimental Rust infrastructure for verified, progressive software delivery. Th
 - Publisher-integrated Instant Play SDK: signed asset index, verified startup subset, background delivery and demand-priority reads.
 - Bounded parallel chunk delivery across explicitly approved peer and HTTPS sources, shared byte reservation and startup barrier.
 - Read-only virtual filesystem core with authenticated file index, lazy range reads, explicit startup warming and bounded range prefetch, plus an optional Linux FUSE mount.
+- Opt-in local transition-frequency predictive prioritization for Instant Play, bounded by signed catalog and byte allowance.
 - Original playable terminal mini-game and negative security tests.
 
 This is not a launcher, game installer, or a production security boundary. It does not launch external games, integrate with Steam, modify processes, or bypass DRM or anti-cheat. The bundled native terminal game demonstrates publisher-integrated asset delivery. No commercial game compatibility or ban-free guarantee is claimed.
@@ -69,6 +70,7 @@ Run `cargo run --features linux-fuse --bin fluxbyte-vfs -- demo MOUNTPOINT` with
 4. Publisher-controlled asset streaming SDK and original terminal game demo (implemented; original demo CI passed). Integrate an existing authorized graphical game next.
 5. Portable VFS and optional Linux FUSE adapter (experimental; validation pending).
 6. Optional Windows WinFsp adapter (experimental; Windows build and mount validation pending).
-7. Authorized graphical game integration, predictive prefetch, WAN P2P and cross-platform launcher.
+7. Opt-in Instant Play predictive prioritization (experimental; validation pending).
+8. Adaptive bandwidth management, authorized graphical game integration, WAN P2P and cross-platform launcher.
 
 See [security policy](SECURITY.md) and [architecture](docs/architecture.md). Proposed project license: Apache-2.0; formal license file and dependency review are pending. Do not assume commercial game redistribution rights.
