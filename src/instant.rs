@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use thiserror::Error;
+use std::time::{Duration, Instant};
 
 const MAX_INDEX: usize = 1024 * 1024;
 const MAX_ASSETS: usize = 4096;
@@ -34,6 +35,8 @@ pub enum InstantError {
     Prediction,
     #[error("background delivery stopped or failed")]
     Background,
+    #[error("invalid adaptive bandwidth settings")]
+    Bandwidth,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -144,7 +147,29 @@ pub struct Progress {
     pub error: Option<String>,
 }
 
+/// Optional background concurrency controller. This regulates scheduling,
+/// not physical link throughput; demand always gets first priority.
+#[derive(Debug, Clone, Copy)]
+struct Adaptive {
+    width: usize,
+    max_width: usize,
+    target: Duration,
+}
+impl Adaptive {
+    fn new(max_width: usize, target: Duration) -> Self {
+        Self { width: 1, max_width, target }
+    }
+    fn observe(&mut self, elapsed: Duration, demand: bool) {
+        if demand || elapsed > self.target {
+            self.width = (self.width / 2).max(1);
+        } else {
+            self.width = (self.width + 1).min(self.max_width);
+        }
+    }
+}
+
 struct Shared {
+    adaptive: Option<Adaptive>,
     prediction: Option<Prediction>,
     progress: Progress,
     pending: VecDeque<String>,
@@ -207,6 +232,7 @@ impl Prediction {
 /// A verified startup subset. The host application may start rendering from
 /// this state before launching the background delivery worker.
 pub struct Prepared {
+    adaptive: Option<Adaptive>,
     catalog: Catalog,
     prediction: Option<Prediction>,
     remaining: Vec<Chunk>,
@@ -235,7 +261,7 @@ impl Prepared {
         let report = pool.deliver(manifest, &cache, Selection::Startup, max_missing_bytes)?.delivery;
         let catalog = Catalog::load(manifest, Arc::new(cache), index_hash)?;
         let remaining = manifest.plan().into_iter().filter(|c| !c.startup).cloned().collect();
-        Ok(Self { catalog, prediction: None, remaining, pool, budget: max_missing_bytes,
+        Ok(Self { catalog, prediction: None, adaptive: None, remaining, pool, budget: max_missing_bytes,
             progress: Progress { phase: Phase::Running, verified_bytes: report.verified_bytes,
                 stored_bytes: report.stored_bytes, total_bytes: manifest.total_bytes(), error: None } })
     }
@@ -273,8 +299,19 @@ impl Prepared {
         Ok(())
     }
 
+    /// Opt-in adaptive background concurrency. Target is the desired maximum
+    /// batch duration (not a hard timeout or a wire-rate limit). Startup is
+    /// already complete; the worker never exceeds the configured source pool.
+    pub fn enable_adaptive_bandwidth(&mut self, target: Duration) -> Result<(), InstantError> {
+        if target < Duration::from_millis(10) || target > Duration::from_secs(60) {
+            return Err(InstantError::Bandwidth);
+        }
+        self.adaptive = Some(Adaptive::new(self.pool.width(), target));
+        Ok(())
+    }
+
     pub fn start(self) -> Result<Session, InstantError> {
-        let shared = Arc::new(Mutex::new(Shared { prediction: self.prediction, progress: self.progress, pending: VecDeque::new(), stop: false }));
+        let shared = Arc::new(Mutex::new(Shared { adaptive: self.adaptive, prediction: self.prediction, progress: self.progress, pending: VecDeque::new(), stop: false }));
         let state = Arc::clone(&shared);
         let cache = Arc::clone(&self.catalog.cache);
         let chunks = self.remaining;
@@ -302,7 +339,7 @@ fn run_worker(state: &Mutex<Shared>, cache: &Cache, chunks: Vec<Chunk>, pool: &S
     let mut order: VecDeque<_> = chunks.into_iter().map(|c| c.hash).collect();
     let mut offset = 0usize;
     loop {
-        let (batch, allowance) = {
+        let (batch, allowance, had_demand) = {
             let mut s = state.lock().unwrap();
             if s.stop { return Ok(()); }
             let mut batch: Vec<Chunk> = Vec::new();
@@ -310,7 +347,9 @@ fn run_worker(state: &Mutex<Shared>, cache: &Cache, chunks: Vec<Chunk>, pool: &S
             // Conservatively reserve logical sizes of already selected chunks
             // when prioritizing guesses. Actual cache-aware budget remains in batch().
             let mut selected_bytes = 0u64;
-            while batch.len() < pool.width() {
+            let had_demand = s.pending.iter().any(|hash| remaining.contains_key(hash));
+            let width = s.adaptive.map_or(pool.width(), |a| if had_demand { 1 } else { a.width });
+            while batch.len() < width {
                 let next = loop {
                     if let Some(hash) = s.pending.pop_front() {
                         if remaining.contains_key(&hash) { break Some(hash); }
@@ -337,12 +376,17 @@ fn run_worker(state: &Mutex<Shared>, cache: &Cache, chunks: Vec<Chunk>, pool: &S
                     None => break,
                 }
             }
-            (batch, allowance)
+            (batch, allowance, had_demand)
         };
         if batch.is_empty() { return Ok(()); }
+        let started = Instant::now();
         let outcome = pool.batch(cache, &batch, allowance, offset, &|| state.lock().unwrap().stop);
         offset = offset.wrapping_add(batch.len());
         let mut s = state.lock().unwrap();
+        let demand = had_demand || s.pending.iter().any(|hash| remaining.contains_key(hash));
+        if outcome.report.delivery.stored_bytes != 0 || demand {
+            if let Some(a) = s.adaptive.as_mut() { a.observe(started.elapsed(), demand); }
+        }
         s.progress.verified_bytes += outcome.report.delivery.verified_bytes;
         s.progress.stored_bytes += outcome.report.delivery.stored_bytes;
         if let Some(error) = outcome.error { return Err(error); }
@@ -357,6 +401,10 @@ pub struct Session {
 
 impl Session {
     pub fn progress(&self) -> Progress { self.shared.lock().unwrap().progress.clone() }
+    /// Current effective background concurrency, if adaptive mode is enabled.
+    pub fn adaptive_width(&self) -> Option<usize> {
+        self.shared.lock().unwrap().adaptive.map(|a| a.width)
+    }
     pub fn prediction_stats(&self) -> Option<PredictionStats> {
         self.shared.lock().unwrap().prediction.as_ref().map(Prediction::stats)
     }
@@ -458,6 +506,31 @@ mod tests {
     }
     fn prepare(f: Fixture, cache: Cache, budget: u64, corrupt: bool) -> Result<Prepared, InstantError> {
         Prepared::prepare(&f.manifest, cache, vec![Box::new(Mock { data: f.data, corrupt_deferred: corrupt })], &f.index, budget)
+    }
+
+    #[test]
+    fn adaptive_controller_increases_and_decreases_with_bounds() {
+        let mut a = Adaptive::new(4, Duration::from_millis(100));
+        for _ in 0..8 { a.observe(Duration::from_millis(50), false); }
+        assert_eq!(a.width, 4);
+        a.observe(Duration::from_millis(101), false);
+        assert_eq!(a.width, 2);
+        a.observe(Duration::from_millis(1), true);
+        assert_eq!(a.width, 1);
+        a.observe(Duration::from_secs(1), false);
+        assert_eq!(a.width, 1);
+    }
+
+    #[test]
+    fn adaptive_mode_preserves_verified_delivery_and_validates_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = prepare(fixture(|_| {}), Cache::open(tmp.path()).unwrap(), u64::MAX, false).unwrap();
+        assert!(p.enable_adaptive_bandwidth(Duration::ZERO).is_err());
+        p.enable_adaptive_bandwidth(Duration::from_millis(100)).unwrap();
+        let mut s = p.start().unwrap();
+        assert_eq!(s.wait().phase, Phase::Complete);
+        assert_eq!(s.adaptive_width(), Some(1));
+        assert_eq!(s.read_asset("b").unwrap().unwrap(), b"bravoalpha");
     }
 
     #[test]
