@@ -8,7 +8,9 @@ description = "Experimental verified progressive content delivery core"
 
 [dependencies]
 blake3 = "1"
-ed25519-dalek = "2"
+ed25519-dalek = "3.0.0"
+# Enforce the patched cryptographic backend (RUSTSEC-2026-0620).
+curve25519-dalek = "5.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -30,7 +32,7 @@ linux-fuse = ["dep:fuser", "dep:libc"]
 windows-winfsp = ["dep:winfsp_wrs", "dep:winfsp_wrs_build"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = { version = "0.14.0", default-features = false, features = ["abi-7-31"], optional = true }
+fuser = { version = "0.16.0", default-features = false, features = ["abi-7-31"], optional = true }
 libc = { version = "0.2", optional = true }
 
 [[bin]]
