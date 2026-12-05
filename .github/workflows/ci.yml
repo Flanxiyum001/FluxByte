@@ -19,3 +19,4 @@ jobs:
       - run: rustup update stable
       - run: cargo +stable test --all-targets
       - run: cargo +stable run --example startup
+      - run: cargo +stable run --example instant_play -- --scripted

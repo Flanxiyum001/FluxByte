@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error as ThisError;
 
-const MAX_SOURCES: usize = 16;
-const ATTEMPTS_PER_SOURCE: usize = 2;
+pub(crate) const MAX_SOURCES: usize = 16;
+pub(crate) const ATTEMPTS_PER_SOURCE: usize = 2;
 
 #[derive(Debug, ThisError)]
 pub enum DeliveryError {
@@ -158,7 +158,7 @@ impl Cache {
         }
     }
 
-    fn store(&self, chunk: &Chunk, data: &[u8]) -> Result<(), DeliveryError> {
+    pub(crate) fn store(&self, chunk: &Chunk, data: &[u8]) -> Result<(), DeliveryError> {
         let path = self.path(chunk)?;
         verify_chunk(chunk, data)?;
         // Never replace symlinks or special entries. Private-directory assumption

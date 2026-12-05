@@ -3,6 +3,7 @@
 pub mod delivery;
 pub mod peer;
 pub mod discovery;
+pub mod instant;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

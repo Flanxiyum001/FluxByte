@@ -2,7 +2,7 @@
 
 ## Delivery model
 
-Publisher metadata -> signature and schema validation -> startup priority queue -> verified content-addressed chunks -> application-specific loader (future).
+Publisher metadata -> signature and schema validation -> startup priority queue -> verified content-addressed chunks -> publisher-integrated asset loader (experimental).
 
 The experimental delivery prototype separates manifest trust from payload sources. A signed manifest contains package identity, monotonic version, exact chunk sizes, hashes and startup flags. The caller supplies a trusted public key, expected package and minimum allowed version. Signature input is the ASCII domain prefix fluxbyte-manifest-v1 followed by a NUL byte and the exact JSON bytes.
 
@@ -12,12 +12,15 @@ The peer adapter implements an explicit TLS 1.3 session on a private IPv4 addres
 
 Optional FBD1 LAN discovery runs alongside an explicit foreground peer session. A directed-broadcast UDP query to port 47771 contains a 4-byte magic, 1-byte type, 16-byte random nonce, zero TCP port field and 9 reserved zero bytes. The 32-byte unicast response echoes the nonce and includes the transfer TCP port. A selected RFC1918 IPv4 interface and /16–/30 prefix restrict eligible source addresses. The recipient constructs endpoint hints from the actual UDP source address and reported TCP port, deduplicates and caps results at 64 within two seconds. The responder attempts at most 16 replies per one-second window and sends no larger payload than the query. UDP hints are unauthenticated and never replace TLS identity verification or recipient token authorization. No automatic connection or package enumeration is performed. The responder is stopped when the sharing session ends.
 
+Instant Play adds a signed-manifest-bound logical asset index. Its startup chunk describes asset IDs and ordered references to verified manifest chunks. Prepared::prepare retrieves startup content, validates the index and exposes only verified startup assets. Prepared::start creates a single background worker. Session::read_asset returns complete verified data or a pending result and queues missing chunk hashes ahead of normal background work at the next chunk boundary. The scheduler shares the startup byte budget, verifies before storage, and records completion/failure. No external executable launch, filesystem driver or arbitrary path access. See the integration guide.
+
 ## Threats and release gates
 
 | Threat | Current control | Remaining release gate |
 | --- | --- | --- |
 | Malicious peer payload | TLS 1.3, BLAKE3 and exact size | Rate limits, public network threat review |
 | Spoofed LAN discovery | Nonce matching, endpoint hints only, TLS authentication before transfer | Real LAN testing, firewall configuration and abuse review |
+| Malicious asset mapping | Signed chunk membership, bounded logical IDs and assembly, startup dependency validation | Asset-parser review and real game integration |
 | Forged manifest | Ed25519 strict verification | Independent key provisioning and rotation |
 | Rollback | Caller-supplied version floor | Durable trusted version and expiry, TUF |
 | Memory exhaustion | Manifest and chunk limits, bounded response reads and request timeouts | Global network quotas and parallel scheduling |
