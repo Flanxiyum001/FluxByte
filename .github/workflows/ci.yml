@@ -1,0 +1,150 @@
+name: Rust prototype CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup update stable
+      - run: cargo +stable test --all-targets
+      - name: Desktop launcher headless tests
+        run: python -m unittest discover -s desktop -p test_launcher.py
+      - name: TLS loopback performance benchmark
+        run: cargo +stable run --release --example peer_benchmark
+      - run: cargo +stable run --example startup
+      - run: cargo +stable run --example instant_play -- --scripted
+      - run: cargo +stable run --example instant_play -- --scripted --predictive
+      - name: Compile and test Linux FUSE adapter
+        if: runner.os == 'Linux'
+        run: cargo +stable test --all-targets --features linux-fuse
+      - name: Linux FUSE smoke test (when runner supports FUSE)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]] || ! command -v fusermount3 >/dev/null; then
+            echo "FUSE device/helper unavailable; mount smoke test skipped."
+            exit 0
+          fi
+          cargo +stable build --features linux-fuse --bin fluxbyte-vfs
+          mnt="$(mktemp -d)"
+          log="$(mktemp)"
+          pid=""
+          cleanup() {
+            if mountpoint -q "$mnt"; then fusermount3 -u "$mnt" || true; fi
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+            cat "$log"
+            rmdir "$mnt" || true
+            rm -f "$log"
+          }
+          trap cleanup EXIT
+          target/debug/fluxbyte-vfs demo "$mnt" >"$log" 2>&1 &
+          pid=$!
+          for i in {1..50}; do
+            if mountpoint -q "$mnt"; then break; fi
+            kill -0 "$pid" || exit 1
+            sleep 0.1
+          done
+          mountpoint -q "$mnt"
+          opts="$(findmnt -n -o OPTIONS --target "$mnt")"
+          for option in ro noexec nosuid nodev; do
+            grep -Eq "(^|,)$option(,|$)" <<< "$opts"
+          done
+          test "$(timeout 15 cat "$mnt/assets/hello.txt")" = "Hello from FluxByte!"
+          test "$(timeout 15 stat -c '%s' "$mnt/assets/deferred.bin")" = 4194304
+          if grep -q 'fetching 4194304 bytes' "$log"; then exit 1; fi
+          test "$(timeout 15 head -c 1 "$mnt/assets/deferred.bin")" = X
+          grep -q 'fetching 4194304 bytes' "$log"
+          if (echo forbidden > "$mnt/assets/new.txt"); then exit 1; fi
+          fusermount3 -u "$mnt"
+          wait "$pid"
+      - name: Install pinned patched WinFsp test SDK on disposable runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP 'winfsp-2.2.26194.msi'
+          Invoke-WebRequest -Uri 'https://github.com/winfsp/winfsp/releases/download/v2.2B3/winfsp-2.2.26194.msi' -OutFile $msi
+          if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne '7B41020618CDCC33D699D0E15C1DF660F0762A09B57080049C565857AC00BD9D') { throw 'WinFsp checksum mismatch' }
+          if ((Get-AuthenticodeSignature $msi).Status -ne 'Valid') { throw 'WinFsp signature invalid' }
+          $p = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', 'ADDLOCAL=ALL') -Wait -PassThru
+          if ($p.ExitCode -notin @(0,3010)) { throw "WinFsp install failed: $($p.ExitCode)" }
+      - name: Compile and test Windows WinFsp adapter
+        if: runner.os == 'Windows'
+        run: cargo +stable test --all-targets --features windows-winfsp
+      - name: Windows mount smoke test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo +stable build --features windows-winfsp --bin fluxbyte-winfsp
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $drive = 'R:'
+          $root = "$drive\"
+          # Use direct Win32-backed .NET IO: PowerShell's FileSystem provider
+          # may not refresh its drive table for a dynamically mounted letter.
+          $assets = "$drive\assets"
+          if ([IO.Directory]::Exists($root) -or ([IO.DriveInfo]::GetDrives().Name -contains $root)) { throw 'Test drive occupied' }
+          $p = [System.Diagnostics.Process]::new()
+          $p.StartInfo.FileName = (Resolve-Path 'target/debug/fluxbyte-winfsp.exe').Path
+          $p.StartInfo.Arguments = "demo $drive $sid"
+          $p.StartInfo.UseShellExecute = $false
+          $p.StartInfo.RedirectStandardInput = $true
+          try {
+            if (-not $p.Start()) { throw 'Unable to start demo' }
+            $ready = $false
+            $lastError = ''
+            for ($i=0; $i -lt 50; $i++) {
+              if ($p.HasExited) { throw "Demo terminated before mounting (exit $($p.ExitCode))" }
+              try {
+                $entries = [IO.Directory]::GetFileSystemEntries($root)
+                if ([IO.Directory]::Exists($assets) -and ($entries -contains $assets)) {
+                  $ready = $true
+                  break
+                }
+                $lastError = 'Root enumerated but assets directory absent'
+              } catch { $lastError = $_.Exception.ToString() }
+              Start-Sleep -Milliseconds 200
+            }
+            if (-not $ready) {
+              Write-Host ("Visible drives: " + ([IO.DriveInfo]::GetDrives().Name -join ', '))
+              throw "Mounted drive inaccessible through native file APIs: $lastError"
+            }
+            if ([IO.File]::ReadAllText("$drive\ASSETS\HELLO.TXT").Trim() -ne 'Hello from FluxByte!') { throw 'Read mismatch' }
+            if ([IO.FileInfo]::new("$drive\assets\deferred.bin").Length -ne 4194304) { throw 'Size mismatch' }
+            $stream = [IO.File]::OpenRead("$drive\assets\deferred.bin")
+            try { if ($stream.ReadByte() -ne 88) { throw 'Deferred byte mismatch' } } finally { $stream.Dispose() }
+            $denied = $false
+            try { [IO.File]::WriteAllText("$drive\assets\new.txt",'forbidden') }
+            catch [UnauthorizedAccessException] { $denied = $true }
+            catch [IO.IOException] { $denied = $true }
+            if (-not $denied -or [IO.File]::Exists("$drive\assets\new.txt")) { throw 'Unexpected write success' }
+            if ([IO.File]::ReadAllText("$drive\assets\hello.txt").Trim() -ne 'Hello from FluxByte!') { throw 'Read failed after write denial' }
+            $p.StandardInput.WriteLine()
+            if (-not $p.WaitForExit(15000)) { throw 'Unmount timed out' }
+            if ($p.ExitCode -ne 0 -or [IO.Directory]::Exists($root) -or ([IO.DriveInfo]::GetDrives().Name -contains $root)) { throw 'Unmount failed' }
+          } finally {
+            if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit() }
+            $p.Dispose()
+          }
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup update stable
+      - run: cargo +stable generate-lockfile
+      - run: cargo +stable install cargo-audit --version 0.23.0 --locked
+      - run: cargo +stable audit --file Cargo.lock
+      - run: cargo +stable tree --locked --all-features

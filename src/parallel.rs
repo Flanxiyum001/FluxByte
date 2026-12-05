@@ -1,0 +1,324 @@
+//! Bounded parallel delivery across explicitly configured sources.
+//! One in-flight request per source object; never trust data or endpoints
+//! obtained from discovery. No new network protocol or credential exchange.
+use crate::{verify_chunk, Chunk, VerifiedManifest};
+use crate::delivery::{Cache, ChunkSource, DeliveryError, Report, Selection, MAX_SOURCES, ATTEMPTS_PER_SOURCE};
+use std::sync::Mutex;
+use std::thread;
+
+pub const MAX_WORKERS: usize = 8;
+pub const DEFAULT_WORKERS: usize = 4;
+pub type Source = Box<dyn ChunkSource + Send>;
+
+pub struct SourcePool {
+    sources: Vec<Mutex<Source>>,
+    width: usize,
+}
+
+#[derive(Debug)]
+pub struct ParallelReport {
+    pub delivery: Report,
+    /// Successfully stored bytes by configured source index. Does not count
+    /// cache hits, rejected data, retransmissions or protocol overhead.
+    pub source_bytes: Vec<u64>,
+}
+
+pub(crate) struct BatchOutcome {
+    pub report: ParallelReport,
+    pub error: Option<DeliveryError>,
+}
+
+impl ParallelReport {
+    fn new(count: usize) -> Self {
+        Self { delivery: Report::default(), source_bytes: vec![0; count] }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.delivery.verified_bytes += other.delivery.verified_bytes;
+        self.delivery.cache_hit_bytes += other.delivery.cache_hit_bytes;
+        self.delivery.stored_bytes += other.delivery.stored_bytes;
+        self.delivery.verified_chunks += other.delivery.verified_chunks;
+        for (a,b) in self.source_bytes.iter_mut().zip(other.source_bytes) { *a += b; }
+    }
+}
+
+impl SourcePool {
+    pub fn new(sources: Vec<Source>, workers: usize) -> Result<Self, DeliveryError> {
+        if sources.len() > MAX_SOURCES { return Err(DeliveryError::SourceCount); }
+        if !(1..=MAX_WORKERS).contains(&workers) { return Err(DeliveryError::WorkerCount); }
+        let width = workers.min(sources.len()).max(1);
+        Ok(Self { sources: sources.into_iter().map(Mutex::new).collect(), width })
+    }
+
+    pub fn width(&self) -> usize { self.width }
+
+    /// Complete the startup group before scheduling any deferred chunk.
+    /// A pool must be used by only one delivery/session at a time; each
+    /// delivery must have exclusive write ownership of its private cache.
+    pub fn deliver(&mut self, manifest: &VerifiedManifest, cache: &Cache, selection: Selection,
+        max_missing_bytes: u64) -> Result<ParallelReport, DeliveryError>
+    {
+        if selection == Selection::Startup && manifest.startup_bytes() == 0 {
+            return Err(DeliveryError::EmptyStartup);
+        }
+        let plan = manifest.plan();
+        let mut report = ParallelReport::new(self.sources.len());
+        let mut offset = 0usize;
+        for startup in [true, false] {
+            if !startup && selection == Selection::Startup { break; }
+            let group: Vec<_> = plan.iter().filter(|c| c.startup == startup).map(|c| (**c).clone()).collect();
+            for batch in group.chunks(self.width) {
+                let outcome = self.batch(cache, batch, max_missing_bytes.saturating_sub(report.delivery.stored_bytes), offset, &|| false);
+                offset = offset.wrapping_add(batch.len());
+                report.add(outcome.report);
+                if let Some(error) = outcome.error { return Err(error); }
+            }
+        }
+        Ok(report)
+    }
+
+    fn fetch(&self, cache: &Cache, chunk: &Chunk, primary: usize,
+        stop: &(dyn Fn() -> bool + Sync)) -> Result<Option<usize>, DeliveryError>
+    {
+        let count = self.sources.len();
+        for step in 0..count {
+            if stop() { return Ok(None); }
+            let index = (primary % count + step) % count;
+            // Only one source mutex is ever held. Distinct workers can fetch
+            // simultaneously; fallbacks serialize on an already busy source.
+            let source = self.sources[index].lock().map_err(|_| DeliveryError::WorkerFailed)?;
+            for _ in 0..ATTEMPTS_PER_SOURCE {
+                if stop() { return Ok(None); }
+                if let Ok(data) = source.fetch(chunk) {
+                    if verify_chunk(chunk, &data).is_ok() {
+                        drop(source);
+                        // Finish a verified in-flight write even after cancel.
+                        cache.store(chunk, &data)?;
+                        return Ok(Some(index));
+                    }
+                }
+            }
+        }
+        if stop() { Ok(None) } else { Err(DeliveryError::Unavailable(chunk.hash.clone())) }
+    }
+
+    /// The caller owns the queue and passes unique, signed chunk descriptors
+    /// in priority order, at most width() at a time. Pre-reserve every missing
+    /// payload before spawning workers. Never start an over-budget transfer.
+    pub(crate) fn batch(&self, cache: &Cache, chunks: &[Chunk], budget: u64,
+        offset: usize, stop: &(dyn Fn() -> bool + Sync)) -> BatchOutcome
+    {
+        let mut report = ParallelReport::new(self.sources.len());
+        let mut error = None;
+        let mut reserved = 0u64;
+        let mut jobs = Vec::new();
+        if chunks.len() > self.width {
+            return BatchOutcome { report, error: Some(DeliveryError::WorkerCount) };
+        }
+        for chunk in chunks {
+            if stop() { break; }
+            let size = u64::from(chunk.size);
+            match cache.read(chunk) {
+                Ok(Some(_)) => {
+                    report.delivery.cache_hit_bytes += size;
+                    report.delivery.verified_bytes += size;
+                    report.delivery.verified_chunks += 1;
+                }
+                Ok(None) => {
+                    if size > budget.saturating_sub(reserved) {
+                        error = Some(DeliveryError::Budget);
+                        break;
+                    }
+                    reserved += size;
+                    jobs.push(chunk);
+                }
+                Err(e) => { error = Some(e); break; }
+            }
+        }
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(jobs.len());
+            for (i, chunk) in jobs.into_iter().enumerate() {
+                let primary = offset.wrapping_add(i);
+                match thread::Builder::new().name("fluxbyte-transfer".into()).spawn_scoped(scope, move || {
+                    self.fetch(cache, chunk, primary, stop)
+                }) {
+                    Ok(handle) => handles.push((chunk, handle)),
+                    Err(e) => {
+                        if error.is_none() { error = Some(e.into()); }
+                        break;
+                    }
+                }
+            }
+            for (chunk, handle) in handles {
+                match handle.join() {
+                    Ok(Ok(Some(source))) => {
+                        let size = u64::from(chunk.size);
+                        report.delivery.stored_bytes += size;
+                        report.delivery.verified_bytes += size;
+                        report.delivery.verified_chunks += 1;
+                        report.source_bytes[source] += size;
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => { if error.is_none() { error = Some(e); } }
+                    Err(_) => { if error.is_none() { error = Some(DeliveryError::WorkerFailed); } }
+                }
+            }
+        });
+        BatchOutcome { report, error }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Manifest;
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::HashMap;
+    use std::sync::{Arc, mpsc, atomic::{AtomicBool, Ordering}};
+    use std::time::Duration;
+
+    fn fixture() -> (VerifiedManifest, HashMap<String, Vec<u8>>) {
+        let mut data = HashMap::new();
+        let chunks = [("late", false), ("boot", true), ("menu", true), ("next", false)]
+            .into_iter().map(|(value, startup)| {
+                let bytes = value.as_bytes().to_vec();
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                data.insert(hash.clone(), bytes);
+                Chunk { hash, size: 4, startup }
+            }).collect();
+        let manifest = Manifest { schema: 1, package: "parallel-fixture".into(), version: 1, chunks };
+        let key = SigningKey::from_bytes(&[42;32]); // test only
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let mut msg = b"fluxbyte-manifest-v1\0".to_vec(); msg.extend_from_slice(&bytes);
+        (VerifiedManifest::verify(&bytes, &key.sign(&msg), &key.verifying_key(), "parallel-fixture", 1).unwrap(), data)
+    }
+
+    struct Mock { data: HashMap<String, Vec<u8>>, corrupt: bool, log: Arc<Mutex<Vec<(usize,bool)>>>, id: usize }
+    impl ChunkSource for Mock {
+        fn fetch(&self, c: &Chunk) -> Result<Vec<u8>, DeliveryError> {
+            self.log.lock().unwrap().push((self.id,c.startup));
+            if self.corrupt { return Ok(vec![0; c.size as usize]); }
+            self.data.get(&c.hash).cloned().ok_or(DeliveryError::Response)
+        }
+    }
+    fn mock(data: &HashMap<String,Vec<u8>>, log: &Arc<Mutex<Vec<(usize,bool)>>>, id: usize, corrupt: bool) -> Source {
+        Box::new(Mock { data: data.clone(), log: log.clone(), id, corrupt })
+    }
+
+    #[test]
+    fn two_sources_are_in_flight_at_once() {
+        struct Gate { data: HashMap<String,Vec<u8>>, entered: mpsc::Sender<usize>, release: mpsc::Receiver<()>, id: usize }
+        impl ChunkSource for Gate {
+            fn fetch(&self, c: &Chunk) -> Result<Vec<u8>, DeliveryError> {
+                self.entered.send(self.id).map_err(|_| DeliveryError::Response)?;
+                self.release.recv_timeout(Duration::from_secs(5)).map_err(|_| DeliveryError::Response)?;
+                self.data.get(&c.hash).cloned().ok_or(DeliveryError::Response)
+            }
+        }
+        let (m,data) = fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (a_tx,a_rx) = mpsc::channel();
+        let (b_tx,b_rx) = mpsc::channel();
+        let mut pool = SourcePool::new(vec![
+            Box::new(Gate { data: data.clone(), entered: entered_tx.clone(), release: a_rx, id: 0 }),
+            Box::new(Gate { data, entered: entered_tx, release: b_rx, id: 1 }),
+        ], 2).unwrap();
+        let worker = thread::spawn(move || pool.deliver(&m,&cache,Selection::Startup,8));
+        let a = entered_rx.recv_timeout(Duration::from_secs(3));
+        let b = entered_rx.recv_timeout(Duration::from_secs(3));
+        let _ = a_tx.send(()); let _ = b_tx.send(());
+        let result = worker.join().unwrap().unwrap();
+        assert_ne!(a.unwrap(),b.unwrap());
+        assert_eq!(result.source_bytes,vec![4,4]);
+        assert_eq!(result.delivery.stored_bytes,8);
+    }
+
+    #[test]
+    fn strict_startup_barrier_and_no_duplicate_downloads() {
+        let (m,data) = fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pool = SourcePool::new(vec![mock(&data,&log,0,false),mock(&data,&log,1,false)],2).unwrap();
+        let result = pool.deliver(&m,&cache,Selection::All,16).unwrap();
+        assert_eq!(result.delivery.verified_chunks,4);
+        assert_eq!(result.source_bytes,vec![8,8]);
+        let entries = log.lock().unwrap();
+        assert_eq!(entries.len(),4);
+        assert!(entries[..2].iter().all(|e| e.1));
+        assert!(entries[2..].iter().all(|e| !e.1));
+        drop(entries);
+        let mut offline = SourcePool::new(vec![],4).unwrap();
+        let reused = offline.deliver(&m,&cache,Selection::All,0).unwrap();
+        assert_eq!(reused.delivery.cache_hit_bytes,16);
+        assert_eq!(reused.delivery.stored_bytes,0);
+    }
+
+    #[test]
+    fn corrupt_source_falls_back_and_is_not_credited() {
+        let (m,data) = fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pool = SourcePool::new(vec![mock(&data,&log,0,true),mock(&data,&log,1,false)],2).unwrap();
+        let result = pool.deliver(&m,&cache,Selection::Startup,8).unwrap();
+        assert_eq!(result.source_bytes,vec![0,8]);
+        assert_eq!(log.lock().unwrap().iter().filter(|e| e.0==0).count(),2);
+    }
+
+    #[test]
+    fn budget_reserved_before_workers_and_resume_is_exact() {
+        let (m,data) = fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pool = SourcePool::new(vec![mock(&data,&log,0,false),mock(&data,&log,1,false)],2).unwrap();
+        assert!(matches!(pool.deliver(&m,&cache,Selection::All,7),Err(DeliveryError::Budget)));
+        assert_eq!(log.lock().unwrap().len(),1);
+        let result = pool.deliver(&m,&cache,Selection::All,12).unwrap();
+        assert_eq!(result.delivery.cache_hit_bytes,4);
+        assert_eq!(result.delivery.stored_bytes,12);
+    }
+
+    #[test]
+    fn cancellation_before_batch_prevents_source_requests() {
+        let (m,data) = fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let pool = SourcePool::new(vec![mock(&data,&log,0,false),mock(&data,&log,1,false)],2).unwrap();
+        let chunks: Vec<_> = m.plan().into_iter().take(2).cloned().collect();
+        let cancelled = AtomicBool::new(true);
+        let outcome = pool.batch(&cache,&chunks,8,0,&|| cancelled.load(Ordering::Acquire));
+        assert!(outcome.error.is_none());
+        assert_eq!(outcome.report.delivery.stored_bytes,0);
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn worker_and_source_limits_are_enforced() {
+        assert!(SourcePool::new(vec![],0).is_err());
+        assert!(SourcePool::new(vec![],MAX_WORKERS+1).is_err());
+        let (_,data) = fixture();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sources = (0..=MAX_SOURCES).map(|i| mock(&data,&log,i,false)).collect();
+        assert!(SourcePool::new(sources,4).is_err());
+        let sources = (0..MAX_SOURCES).map(|i| mock(&data,&log,i,false)).collect();
+        assert_eq!(SourcePool::new(sources,MAX_WORKERS).unwrap().width(),MAX_WORKERS);
+        assert_eq!(SourcePool::new(vec![],4).unwrap().width(),1);
+    }
+
+    #[test]
+    fn all_sources_corrupt_never_publish_data() {
+        let (m,data) = fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pool = SourcePool::new(vec![mock(&data,&log,0,true),mock(&data,&log,1,true)],2).unwrap();
+        assert!(pool.deliver(&m,&cache,Selection::Startup,8).is_err());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(),0);
+        assert_eq!(log.lock().unwrap().len(),8);
+    }
+}

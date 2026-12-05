@@ -1,0 +1,52 @@
+[package]
+name = "fluxbyte"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "fluxbyte"
+description = "Experimental verified progressive content delivery core"
+
+[dependencies]
+blake3 = "1"
+ed25519-dalek = "3.0.0"
+# Enforce the patched cryptographic backend (RUSTSEC-2026-0620).
+curve25519-dalek = "5.1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+tempfile = "3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2"
+subtle = "2"
+zeroize = "1"
+
+getrandom = "0.3"
+
+[dev-dependencies]
+rcgen = "0.14"
+
+[features]
+default = []
+linux-fuse = ["dep:fuser", "dep:libc"]
+windows-winfsp = ["dep:winfsp_wrs", "dep:winfsp_wrs_build"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.16.0", default-features = false, features = ["abi-7-31"], optional = true }
+libc = { version = "0.2", optional = true }
+
+[[bin]]
+name = "fluxbyte-vfs"
+path = "src/bin/fluxbyte-vfs.rs"
+required-features = ["linux-fuse"]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winfsp_wrs = { version = "=0.4.1", default-features = false, optional = true }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winfsp_wrs_build = { version = "=0.4.1", optional = true }
+
+[[bin]]
+name = "fluxbyte-winfsp"
+path = "src/bin/fluxbyte-winfsp.rs"
+required-features = ["windows-winfsp"]

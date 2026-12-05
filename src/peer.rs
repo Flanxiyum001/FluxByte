@@ -1,0 +1,342 @@
+//! Explicit, private-network peer transfers. No discovery or public sharing.
+//! TLS authenticates the server; a random, out-of-band shared secret authorizes
+//! one recipient. The publisher manifest is independently verified on both ends.
+use crate::delivery::{Cache, ChunkSource, DeliveryError};
+use crate::{valid_hash, verify_chunk, Chunk, VerifiedManifest, MAX_CHUNK};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+const MAGIC: &[u8; 4] = b"FBP1";
+const ALPN: &[u8] = b"fluxbyte-peer/1";
+const TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECTIONS: u32 = 100_000;
+
+/// 32 cryptographically random bytes, exchanged privately out of band.
+/// Never log or pass the token as a command-line argument.
+pub struct ShareToken(Zeroizing<[u8; 32]>);
+impl ShareToken {
+    pub fn new(bytes: [u8; 32]) -> Result<Self, DeliveryError> {
+        if bytes.iter().all(|&b| b == 0) { return Err(DeliveryError::Peer); }
+        Ok(Self(Zeroizing::new(bytes)))
+    }
+}
+
+fn private_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v) if v.is_private() || v.is_loopback())
+}
+
+/// Explicit private mesh VPN address range. This is not proof of tunnel identity.
+pub fn overlay_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v) if v.octets()[0] == 100 && (64..=127).contains(&v.octets()[1]))
+}
+
+fn endpoint_ok(addr: SocketAddr) -> bool {
+    private_ip(addr.ip()) && addr.port() != 0
+}
+
+/// Recalculate the remaining timeout before every socket operation, including
+/// TLS handshakes. This bounds slow clients that drip bytes into a connection.
+struct DeadlineSocket {
+    socket: TcpStream,
+    deadline: Instant,
+}
+impl DeadlineSocket {
+    fn new(socket: TcpStream) -> Self {
+        Self { socket, deadline: Instant::now() + TIMEOUT }
+    }
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "peer deadline"))
+    }
+}
+impl Read for DeadlineSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(Some(self.remaining()?))?;
+        self.socket.read(buf)
+    }
+}
+impl Write for DeadlineSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        self.socket.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        self.socket.flush()
+    }
+}
+
+fn client_config(root: CertificateDer<'static>) -> Result<Arc<ClientConfig>, DeliveryError> {
+    let mut roots = RootCertStore::empty();
+    roots.add(root).map_err(|_| DeliveryError::Peer)?;
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13]).map_err(|_| DeliveryError::Peer)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    // Never send request credentials as replayable early data.
+    cfg.enable_early_data = false;
+    cfg.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(cfg))
+}
+
+pub struct PeerSource {
+    addr: SocketAddr,
+    name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+    token: ShareToken,
+}
+impl PeerSource {
+    /// Only explicit IPv4 private/loopback addresses. The dedicated trust
+    /// certificate and server name must be independently verified by the user.
+    pub fn new(addr: SocketAddr, name: &str, root: CertificateDer<'static>, token: ShareToken)
+        -> Result<Self, DeliveryError>
+    {
+        if !endpoint_ok(addr) { return Err(DeliveryError::Peer); }
+        Self::paired(addr, name, root, token)
+    }
+    /// Caller must independently configure and authenticate a private mesh VPN.
+    pub fn new_overlay(addr: SocketAddr, name: &str, root: CertificateDer<'static>, token: ShareToken) -> Result<Self, DeliveryError> {
+        if !overlay_ip(addr.ip()) || addr.port() == 0 { return Err(DeliveryError::Peer); }
+        Self::paired(addr, name, root, token)
+    }
+    fn paired(addr: SocketAddr, name: &str, root: CertificateDer<'static>, token: ShareToken) -> Result<Self, DeliveryError> {
+        let name = ServerName::try_from(name.to_owned()).map_err(|_| DeliveryError::Peer)?;
+        Ok(Self { addr, name, config: client_config(root)?, token })
+    }
+}
+impl ChunkSource for PeerSource {
+    fn fetch(&self, chunk: &Chunk) -> Result<Vec<u8>, DeliveryError> {
+        if !valid_hash(&chunk.hash) || chunk.size == 0 || chunk.size as usize > MAX_CHUNK {
+            return Err(DeliveryError::Peer);
+        }
+        let tcp = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT)?;
+        let connection = ClientConnection::new(self.config.clone(), self.name.clone())
+            .map_err(|_| DeliveryError::Peer)?;
+        let mut stream = StreamOwned::new(connection, DeadlineSocket::new(tcp));
+        // Explicitly finish the TLS handshake before sending the bearer token.
+        while stream.conn.is_handshaking() {
+            stream.conn.complete_io(&mut stream.sock)?;
+        }
+        if stream.conn.alpn_protocol() != Some(ALPN) { return Err(DeliveryError::Peer); }
+        stream.write_all(MAGIC)?;
+        stream.write_all(self.token.0.as_ref())?;
+        stream.write_all(chunk.hash.as_bytes())?;
+        stream.flush()?;
+        let mut length = [0; 4];
+        stream.read_exact(&mut length)?;
+        if u32::from_be_bytes(length) != chunk.size { return Err(DeliveryError::Peer); }
+        let mut data = vec![0; chunk.size as usize];
+        stream.read_exact(&mut data)?;
+        verify_chunk(chunk, &data)?;
+        Ok(data)
+    }
+}
+
+/// Explicit sharing session. No scan of the host or arbitrary path requests.
+/// Shares only chunks in one independently verified manifest and present in
+/// the private verified cache. Operator must already have redistribution rights.
+pub struct PeerServer {
+    config: Arc<ServerConfig>,
+    token: ShareToken,
+    allowed: HashMap<String, Chunk>,
+    cache: Cache,
+    remaining_bytes: u64,
+}
+
+impl PeerServer {
+    pub fn new(
+        manifest: &VerifiedManifest, cache: Cache, certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>, token: ShareToken, upload_budget: u64,
+    ) -> Result<Self, DeliveryError> {
+        if upload_budget == 0 || certs.is_empty() { return Err(DeliveryError::Peer); }
+        let mut config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13]).map_err(|_| DeliveryError::Peer)?
+            .with_no_client_auth()
+            .with_single_cert(certs, key).map_err(|_| DeliveryError::Peer)?;
+        config.alpn_protocols = vec![ALPN.to_vec()];
+        config.max_early_data_size = 0;
+        config.send_tls13_tickets = 0;
+        let allowed = manifest.plan().into_iter().map(|c| (c.hash.clone(), c.clone())).collect();
+        Ok(Self { config: Arc::new(config), token, allowed, cache, remaining_bytes: upload_budget })
+    }
+
+    pub fn remaining_bytes(&self) -> u64 { self.remaining_bytes }
+
+    fn serve_one(&mut self, tcp: TcpStream, recipient: Option<IpAddr>) -> Result<(), DeliveryError> {
+        let remote = tcp.peer_addr()?.ip();
+        if !recipient.map_or_else(|| private_ip(remote), |allowed| remote == allowed) { return Err(DeliveryError::Peer); }
+        let connection = ServerConnection::new(self.config.clone()).map_err(|_| DeliveryError::Peer)?;
+        let mut stream = StreamOwned::new(connection, DeadlineSocket::new(tcp));
+        while stream.conn.is_handshaking() { stream.conn.complete_io(&mut stream.sock)?; }
+        if stream.conn.alpn_protocol() != Some(ALPN) { return Err(DeliveryError::Peer); }
+        let mut request = Zeroizing::new([0u8; 100]);
+        stream.read_exact(request.as_mut())?;
+        // Unauthorized callers and unknown hashes receive the same empty reply.
+        let permitted = &request[..4] == MAGIC
+            && bool::from(request[4..36].ct_eq(self.token.0.as_ref()));
+        let hash = std::str::from_utf8(&request[36..]).ok();
+        let payload = if permitted {
+            hash.and_then(|h| self.allowed.get(h))
+                .filter(|c| u64::from(c.size) <= self.remaining_bytes)
+                .and_then(|c| self.cache.read(c).ok().flatten())
+        } else { None };
+        if let Some(data) = payload {
+            // Charge before writing, including failed or interrupted sends.
+            self.remaining_bytes -= data.len() as u64;
+            stream.write_all(&(data.len() as u32).to_be_bytes())?;
+            stream.write_all(&data)?;
+        } else {
+            stream.write_all(&0u32.to_be_bytes())?;
+        }
+        stream.flush()?;
+        Ok(())
+    }
+
+    /// Sequential, bounded connection count and total payload allowance.
+    /// Explicit start only, no background service, UPnP, relay or port forwarding.
+    /// Waits for incoming connections until the allowance or count is exhausted;
+    /// the operator can stop it at any time (Ctrl-C in the CLI).
+    pub fn serve(&mut self, listener: TcpListener, max_connections: u32) -> Result<(), DeliveryError> {
+        if !private_ip(listener.local_addr()?.ip()) || max_connections == 0 || max_connections > MAX_CONNECTIONS {
+            return Err(DeliveryError::Peer);
+        }
+        self.serve_bounded(listener, max_connections, None)
+    }
+    /// WAN mode requires an explicit overlay bind address and one recipient.
+    pub fn serve_overlay(&mut self, listener: TcpListener, max_connections: u32, recipient: IpAddr) -> Result<(), DeliveryError> {
+        let local = listener.local_addr()?.ip();
+        if !overlay_ip(local) || !overlay_ip(recipient) || local == recipient || max_connections == 0 || max_connections > MAX_CONNECTIONS {
+            return Err(DeliveryError::Peer);
+        }
+        self.serve_bounded(listener, max_connections, Some(recipient))
+    }
+    fn serve_bounded(&mut self, listener: TcpListener, max_connections: u32, recipient: Option<IpAddr>) -> Result<(), DeliveryError> {
+        for _ in 0..max_connections {
+            if self.remaining_bytes == 0 { break; }
+            let (tcp, _) = listener.accept()?;
+            // Failures do not crash the service. Never log credentials or hashes.
+            let _ = self.serve_one(tcp, recipient);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Manifest, delivery::{deliver, Selection}};
+    use ed25519_dalek::{Signer, SigningKey};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    fn chunk(data: &[u8]) -> Chunk {
+        Chunk { hash: blake3::hash(data).to_hex().to_string(), size: data.len() as u32, startup: true }
+    }
+    fn manifest(c: Chunk) -> VerifiedManifest {
+        let key = SigningKey::from_bytes(&[42; 32]); // test only
+        let data = serde_json::to_vec(&Manifest { schema: 1, package: "peer-fixture".into(), version: 1, chunks: vec![c] }).unwrap();
+        let mut msg = b"fluxbyte-manifest-v1\0".to_vec();
+        msg.extend_from_slice(&data);
+        VerifiedManifest::verify(&data, &key.sign(&msg), &key.verifying_key(), "peer-fixture", 1).unwrap()
+    }
+    fn token(b: u8) -> ShareToken { ShareToken::new([b; 32]).unwrap() }
+    fn fixture(budget: u64, count: u32) -> (PeerSource, CertificateDer<'static>, SocketAddr, std::thread::JoinHandle<u64>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = chunk(b"boot");
+        let m = manifest(c.clone());
+        std::fs::write(tmp.path().join(&c.hash), b"boot").unwrap();
+        // Cached but not in the approved manifest: must not be exposed.
+        std::fs::write(tmp.path().join(chunk(b"private").hash), b"private").unwrap();
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let root = generated.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let source = PeerSource::new(addr, "localhost", root.clone(), token(7)).unwrap();
+        let mut server = PeerServer::new(&m, Cache::open(tmp.path()).unwrap(), vec![root.clone()], key, token(7), budget).unwrap();
+        let worker = std::thread::spawn(move || {
+            server.serve(listener, count).unwrap();
+            drop(tmp);
+            server.remaining_bytes()
+        });
+        (source, root, addr, worker)
+    }
+
+    #[test]
+    fn loopback_tls_transfer_and_cache() {
+        let (source, _, _, worker) = fixture(4, 1);
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let m = manifest(chunk(b"boot"));
+        let result = deliver(&m, &cache, &[&source], Selection::Startup, 4).unwrap();
+        assert_eq!(result.stored_bytes, 4);
+        assert_eq!(cache.read(&chunk(b"boot")).unwrap().unwrap(), b"boot");
+        assert_eq!(worker.join().unwrap(), 0);
+    }
+    #[test]
+    fn wrong_token_and_unlisted_chunk_denied() {
+        let (source, root, addr, worker) = fixture(8, 2);
+        let wrong = PeerSource::new(addr, "localhost", root, token(9)).unwrap();
+        assert!(wrong.fetch(&chunk(b"boot")).is_err());
+        assert!(source.fetch(&chunk(b"private")).is_err());
+        assert_eq!(worker.join().unwrap(), 8);
+    }
+    #[test]
+    fn wrong_certificate_denied() {
+        let (_, _, addr, worker) = fixture(8, 1);
+        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let wrong = PeerSource::new(addr, "localhost", other.cert.der().clone(), token(7)).unwrap();
+        assert!(wrong.fetch(&chunk(b"boot")).is_err());
+        assert_eq!(worker.join().unwrap(), 8);
+    }
+    #[test]
+    fn upload_budget_is_enforced() {
+        let (source, _, _, worker) = fixture(5, 2);
+        assert_eq!(source.fetch(&chunk(b"boot")).unwrap(), b"boot");
+        assert!(source.fetch(&chunk(b"boot")).is_err());
+        assert_eq!(worker.join().unwrap(), 1);
+    }
+    #[test]
+    fn overlay_range_is_explicit_and_bounded() {
+        for ip in ["100.64.0.1", "100.127.255.254"] {
+            assert!(overlay_ip(ip.parse().unwrap()));
+            assert!(!endpoint_ok(format!("{ip}:443").parse().unwrap()));
+        }
+        for ip in ["100.63.0.1", "100.128.0.1", "8.8.8.8", "0.0.0.0", "127.0.0.1", "::1"] {
+            assert!(!overlay_ip(ip.parse().unwrap()));
+        }
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap().cert.der().clone();
+        assert!(PeerSource::new_overlay("100.64.0.2:7443".parse().unwrap(), "localhost", cert.clone(), token(7)).is_ok());
+        assert!(PeerSource::new_overlay("8.8.8.8:7443".parse().unwrap(), "localhost", cert, token(7)).is_err());
+    }
+    #[test]
+    fn invalid_address_and_zero_token_rejected() {
+        assert!(!endpoint_ok("8.8.8.8:443".parse().unwrap()));
+        assert!(!endpoint_ok("0.0.0.0:443".parse().unwrap()));
+        assert!(!endpoint_ok("127.0.0.1:0".parse().unwrap()));
+        assert!(endpoint_ok("192.168.0.2:443".parse().unwrap()));
+        assert!(ShareToken::new([0; 32]).is_err());
+    }
+    #[test]
+    fn unavailable_peer_falls_back_to_alternate_source() {
+        struct Alternate;
+        impl ChunkSource for Alternate {
+            fn fetch(&self, _: &Chunk) -> Result<Vec<u8>, DeliveryError> { Ok(b"boot".to_vec()) }
+        }
+        let (_, root, addr, worker) = fixture(8, 2);
+        let wrong = PeerSource::new(addr, "localhost", root, token(9)).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let result = deliver(&manifest(chunk(b"boot")), &Cache::open(temp.path()).unwrap(), &[&wrong, &Alternate], Selection::Startup, 4).unwrap();
+        assert_eq!(result.stored_bytes, 4);
+        assert_eq!(worker.join().unwrap(), 8);
+    }
+}
