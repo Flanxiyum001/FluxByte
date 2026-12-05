@@ -680,7 +680,7 @@ mod tests {
         p.observe_asset("boot").unwrap();
         let demand=blake3::hash(b"alpha").to_hex().to_string();
         let guess=blake3::hash(b"bravo").to_hex().to_string();
-        let shared=Mutex::new(Shared {prediction:p.prediction,progress:p.progress,pending:VecDeque::from([demand.clone()]),stop:false});
+        let shared=Mutex::new(Shared {adaptive:None,prediction:p.prediction,progress:p.progress,pending:VecDeque::from([demand.clone()]),stop:false});
         // Both are available from the synthetic source. Concurrency is one.
         run_worker(&shared,&p.catalog.cache,p.remaining,&p.pool,p.budget).unwrap();
         // Only bravo can be prediction-selected: alpha was already demanded.
