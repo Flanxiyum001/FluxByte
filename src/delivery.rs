@@ -135,6 +135,9 @@ impl Cache {
         Ok(Self { root: root.canonicalize()? })
     }
 
+    #[cfg(all(target_os = "linux", feature = "linux-fuse"))]
+    pub(crate) fn root(&self) -> &Path { &self.root }
+
     fn path(&self, chunk: &Chunk) -> Result<PathBuf, DeliveryError> {
         check_descriptor(chunk)?;
         Ok(self.root.join(&chunk.hash))

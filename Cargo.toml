@@ -23,3 +23,16 @@ getrandom = "0.3"
 
 [dev-dependencies]
 rcgen = "0.14"
+
+[features]
+default = []
+linux-fuse = ["dep:fuser", "dep:libc"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.14.0", default-features = false, features = ["abi-7-31"], optional = true }
+libc = { version = "0.2", optional = true }
+
+[[bin]]
+name = "fluxbyte-vfs"
+path = "src/bin/fluxbyte-vfs.rs"
+required-features = ["linux-fuse"]

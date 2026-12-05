@@ -1,0 +1,68 @@
+//! Optional Linux mount command. No automatic mounts or external game launch.
+#![forbid(unsafe_code)]
+#[cfg(target_os="linux")]
+mod linux {
+    use ed25519_dalek::{Signature,SigningKey,Signer,VerifyingKey};
+    use fluxbyte::{Chunk,Manifest,VerifiedManifest,MAX_MANIFEST};
+    use fluxbyte::delivery::{Cache,ChunkSource,DeliveryError,HttpsSource};
+    use fluxbyte::parallel::{Source,DEFAULT_WORKERS};
+    use fluxbyte::vfs::{FileEntry,FileIndex,Vfs};
+    use std::{collections::HashMap,fs::File,io::{self,Read},path::Path};
+
+    const USAGE:&str="fluxbyte-vfs demo MOUNTPOINT | mount MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE INDEX_HASH MOUNTPOINT MAX_MISSING_BYTES [HTTPS_ORIGIN ...]";
+    fn decode<const N:usize>(s:&str)->Result<[u8;N],io::Error>{
+        let invalid=||io::Error::new(io::ErrorKind::InvalidInput,"invalid hex");
+        if s.len()!=N*2||!s.is_ascii(){return Err(invalid());}
+        let mut bytes=[0;N];
+        for (i,b) in bytes.iter_mut().enumerate(){*b=u8::from_str_radix(&s[i*2..i*2+2],16).map_err(|_|invalid())?;}
+        Ok(bytes)
+    }
+    struct Demo(HashMap<String,Vec<u8>>);
+    impl ChunkSource for Demo{
+        fn fetch(&self,c:&Chunk)->Result<Vec<u8>,DeliveryError>{
+            println!("Synthetic source fetching {} bytes",c.size);
+            self.0.get(&c.hash).cloned().ok_or(DeliveryError::Response)
+        }
+    }
+    fn demo(path:&Path)->Result<(),Box<dyn std::error::Error>>{
+        let text=b"Hello from FluxByte!\n".to_vec();
+        let large=vec![b'X';4*1024*1024];
+        let a=blake3::hash(&text).to_hex().to_string();
+        let b=blake3::hash(&large).to_hex().to_string();
+        let index=serde_json::to_vec(&FileIndex{schema:1,files:vec![
+            FileEntry{path:"assets/hello.txt".into(),chunks:vec![a.clone()]},
+            FileEntry{path:"assets/deferred.bin".into(),chunks:vec![b.clone()]},
+        ]})?;
+        let h=blake3::hash(&index).to_hex().to_string();
+        let data:HashMap<_,_>=[(a,text),(b,large),(h.clone(),index)].into_iter().collect();
+        let chunks=data.iter().map(|(hash,bytes)|Chunk{hash:hash.clone(),size:bytes.len() as u32,startup:hash==&h}).collect();
+        let bytes=serde_json::to_vec(&Manifest{schema:1,package:"vfs-demo".into(),version:1,chunks})?;
+        // Public fixture signing key is restricted to synthetic local demo.
+        let key=SigningKey::from_bytes(&[42;32]);
+        let mut msg=b"fluxbyte-manifest-v1\0".to_vec();msg.extend_from_slice(&bytes);
+        let manifest=VerifiedManifest::verify(&bytes,&key.sign(&msg),&key.verifying_key(),"vfs-demo",1)?;
+        let tmp=tempfile::tempdir()?;
+        let vfs=Vfs::open(&manifest,Cache::open(tmp.path())?,vec![Box::new(Demo(data))],&h,manifest.total_bytes(),1)?;
+        println!("Mounting synthetic assets; only the file index is cached.");
+        fluxbyte::linux_fuse::mount(vfs,path)?;
+        Ok(())
+    }
+    pub fn run()->Result<(),Box<dyn std::error::Error>>{
+        let a:Vec<String>=std::env::args().skip(1).collect();
+        if a.len()==2&&a[0]=="demo"{return demo(Path::new(&a[1]));}
+        if a.len()<10||a.len()>26||a[0]!="mount"{return Err(USAGE.into());}
+        let mut bytes=Vec::new();
+        File::open(&a[1])?.take(MAX_MANIFEST as u64+1).read_to_end(&mut bytes)?;
+        let manifest=VerifiedManifest::verify(&bytes,&Signature::from_bytes(&decode::<64>(&a[2])?),
+            &VerifyingKey::from_bytes(&decode::<32>(&a[3])?)?,&a[4],a[5].parse()?)?;
+        let cache=Cache::open(Path::new(&a[6]))?;
+        let sources:Vec<Source>=a[10..].iter().map(|s|HttpsSource::new(s).map(|x|Box::new(x) as Source)).collect::<Result<_,_>>()?;
+        let vfs=Vfs::open(&manifest,cache,sources,&a[7],a[9].parse()?,DEFAULT_WORKERS)?;
+        fluxbyte::linux_fuse::mount(vfs,Path::new(&a[8]))?;
+        Ok(())
+    }
+}
+#[cfg(target_os="linux")]
+fn main(){if let Err(e)=linux::run(){eprintln!("FluxByte VFS: {e}");std::process::exit(1);}}
+#[cfg(not(target_os="linux"))]
+fn main(){eprintln!("Linux FUSE adapter is unavailable on this platform.");std::process::exit(1);}

@@ -5,6 +5,9 @@ pub mod peer;
 pub mod discovery;
 pub mod instant;
 pub mod parallel;
+pub mod vfs;
+#[cfg(all(target_os = "linux", feature = "linux-fuse"))]
+pub mod linux_fuse;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

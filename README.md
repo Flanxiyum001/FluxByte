@@ -15,6 +15,7 @@ Experimental Rust infrastructure for verified, progressive software delivery. Th
 - Explicit, opt-in LAN endpoint discovery with bounded UDP probes; discovered endpoints are untrusted until TLS authentication.
 - Publisher-integrated Instant Play SDK: signed asset index, verified startup subset, background delivery and demand-priority reads.
 - Bounded parallel chunk delivery across explicitly approved peer and HTTPS sources, shared byte reservation and startup barrier.
+- Read-only virtual filesystem core with authenticated file index, lazy range reads and optional Linux FUSE mount.
 - Original playable terminal mini-game and negative security tests.
 
 This is not a launcher, game installer, or a production security boundary. It does not launch external games, integrate with Steam, modify processes, or bypass DRM or anti-cheat. The bundled native terminal game demonstrates publisher-integrated asset delivery. No commercial game compatibility or ban-free guarantee is claimed.
@@ -42,7 +43,7 @@ cargo run -- startup manifest.json SIGNATURE_HEX TRUSTED_PUBLIC_KEY_HEX PACKAGE 
 cargo run -- all manifest.json SIGNATURE_HEX TRUSTED_PUBLIC_KEY_HEX PACKAGE MIN_VERSION CACHE_DIR MAX_MISSING_BYTES https://host/chunks/
 ```
 
-These are command templates, not real endpoints or credentials. Multiple explicitly approved HTTPS origins can be supplied; omit all origins for cache-only verification. The byte budget counts newly stored payload, not network overhead or failed attempts. Completed chunks survive ordinary interruption and are verified again on restart; partially received chunks restart from zero. No files are assembled or launched yet. HTTP integration against a real TLS endpoint, benchmarks and security review remain release gates.
+These are command templates, not real endpoints or credentials. Multiple explicitly approved HTTPS origins can be supplied; omit all origins for cache-only verification. The byte budget counts newly stored payload, not network overhead or failed attempts. Completed chunks survive ordinary interruption and are verified again on restart; partially received chunks restart from zero. The separate VFS can expose signed file mappings without assembling full files; no external executable is launched. HTTP integration against a real TLS endpoint, benchmarks and security review remain release gates.
 
 ## Private friend-to-friend transfers
 
@@ -56,12 +57,17 @@ Run `cargo run --example instant_play` for the interactive Cell Quest demo, or a
 
 The CLI and Instant Play SDK use a bounded source pool (default four workers, maximum eight; up to sixteen explicitly approved source objects). Set `--workers N` before HTTPS origins in the main CLI, or append additional `--peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE` arguments to the peer fetch command. Each peer needs independently verified credentials. See [parallel delivery](docs/parallel.md) for examples and limitations.
 
+## Virtual filesystem (Linux prototype)
+
+Run `cargo run --features linux-fuse --bin fluxbyte-vfs -- demo MOUNTPOINT` with an existing empty private directory and working Linux FUSE support. List files and read them with ordinary commands. The synthetic fixture mounts after fetching its file index and fetches file chunks only on read. The mount is read-only, owner-only and non-executable. See [VFS guide](docs/vfs.md). Windows and macOS mount adapters are not yet implemented.
+
 ## Roadmap
 
 1. Verified delivery primitives (this change).
 2. HTTPS origin fetching, persistent atomic cache and chunk-level resume (implemented; integration testing pending). Real benchmark harness pending.
 3. Explicit opt-in authenticated private-network transfers, source fallback and session upload allowance (experimental; see peer guide). Private LAN discovery and bounded parallel source scheduling implemented; bandwidth-rate controls pending.
 4. Publisher-controlled asset streaming SDK and original terminal game demo (implemented; original demo CI passed). Integrate an existing authorized graphical game next.
-5. On-demand filesystem adapters, predictive prefetch, WAN P2P and cross-platform launcher.
+5. Portable VFS and optional Linux FUSE adapter (experimental; validation pending).
+6. Authorized graphical game integration, Windows mount adapter, predictive prefetch, WAN P2P and cross-platform launcher.
 
 See [security policy](SECURITY.md) and [architecture](docs/architecture.md). Proposed project license: Apache-2.0; formal license file and dependency review are pending. Do not assume commercial game redistribution rights.
