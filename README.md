@@ -12,6 +12,7 @@ Experimental Rust infrastructure for verified, progressive software delivery. Th
 - Persistent content-addressed cache with atomic writes, revalidation and chunk-level resume.
 - Startup-only or complete retrieval, explicit missing-byte budget and CLI.
 - Explicit TLS 1.3 friend-to-friend transfers, approved manifest allowlist, session upload allowance and HTTPS fallback.
+- Explicit, opt-in LAN endpoint discovery with bounded UDP probes; discovered endpoints are untrusted until TLS authentication.
 - Synthetic example and negative security tests.
 
 This is not a launcher, game installer, or a production security boundary. It does not execute games, integrate with Steam, modify processes, or bypass DRM or anti-cheat. No commercial game compatibility or ban-free guarantee is claimed.
@@ -42,13 +43,13 @@ These are command templates, not real endpoints or credentials. Multiple explici
 
 ## Private friend-to-friend transfers
 
-See [peer setup and security boundaries](docs/peer.md). No peer listener starts unless explicitly requested. Use only content you have permission to redistribute.
+See [peer setup and security boundaries](docs/peer.md). No peer listener or discovery responder starts unless explicitly requested. To locate opted-in peers, run `cargo run --bin fluxbyte-peer -- discover LOCAL_IPV4 PREFIX`; configure the actual local interface and subnet prefix. Use only content you have permission to redistribute.
 
 ## Roadmap
 
 1. Verified delivery primitives (this change).
 2. HTTPS origin fetching, persistent atomic cache and chunk-level resume (implemented; integration testing pending). Real benchmark harness pending.
-3. Explicit opt-in authenticated private-network transfers, source fallback and session upload allowance (experimental; see peer guide). Discovery, parallelism and bandwidth-rate controls pending.
+3. Explicit opt-in authenticated private-network transfers, source fallback and session upload allowance (experimental; see peer guide). Private LAN discovery implemented; parallelism and bandwidth-rate controls pending.
 4. Publisher-controlled asset streaming demo in an open-source game.
 5. On-demand filesystem adapters, predictive prefetch, WAN P2P and cross-platform launcher.
 

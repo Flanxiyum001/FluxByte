@@ -10,11 +10,14 @@ The HTTPS origin adapter receives raw chunks over certificate-validated HTTPS. I
 
 The peer adapter implements an explicit TLS 1.3 session on a private IPv4 address. The receiver trusts a dedicated certificate and server name out of band; the sender checks a random shared token in constant time. Protocol FBP1: client sends four magic bytes, 32 token bytes and 64 lowercase hexadecimal hash bytes after TLS handshake. Server replies with a big-endian u32 payload length followed by verified bytes; zero length uniformly denies unauthorized, missing or unavailable content. A signed-package allowlist constrains sharing; each request is separately authenticated and bounded. The server charges payload allowance before send and accepts one connection at a time. The existing scheduler can try peer sources before HTTPS origins. There is no public discovery, NAT traversal, entitlement service or parallel transfer yet.
 
+Optional FBD1 LAN discovery runs alongside an explicit foreground peer session. A directed-broadcast UDP query to port 47771 contains a 4-byte magic, 1-byte type, 16-byte random nonce, zero TCP port field and 9 reserved zero bytes. The 32-byte unicast response echoes the nonce and includes the transfer TCP port. A selected RFC1918 IPv4 interface and /16–/30 prefix restrict eligible source addresses. The recipient constructs endpoint hints from the actual UDP source address and reported TCP port, deduplicates and caps results at 64 within two seconds. The responder attempts at most 16 replies per one-second window and sends no larger payload than the query. UDP hints are unauthenticated and never replace TLS identity verification or recipient token authorization. No automatic connection or package enumeration is performed. The responder is stopped when the sharing session ends.
+
 ## Threats and release gates
 
 | Threat | Current control | Remaining release gate |
 | --- | --- | --- |
 | Malicious peer payload | TLS 1.3, BLAKE3 and exact size | Rate limits, public network threat review |
+| Spoofed LAN discovery | Nonce matching, endpoint hints only, TLS authentication before transfer | Real LAN testing, firewall configuration and abuse review |
 | Forged manifest | Ed25519 strict verification | Independent key provisioning and rotation |
 | Rollback | Caller-supplied version floor | Durable trusted version and expiry, TUF |
 | Memory exhaustion | Manifest and chunk limits, bounded response reads and request timeouts | Global network quotas and parallel scheduling |

@@ -3,6 +3,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use fluxbyte::delivery::{deliver, Cache, ChunkSource, HttpsSource, Selection};
 use fluxbyte::peer::{PeerServer, PeerSource, ShareToken};
+use fluxbyte::discovery::{Advertiser, Lan, discover};
 use fluxbyte::{VerifiedManifest, MAX_MANIFEST};
 use std::fs::File;
 use std::io::{self, Cursor, Read};
@@ -10,7 +11,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-const USAGE: &str = "fluxbyte-peer serve --authorized-content MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE BIND CERT_PEM KEY_PEM TOKEN_FILE UPLOAD_BYTES MAX_CONNECTIONS\nfluxbyte-peer fetch startup|all MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES [HTTPS_ORIGIN ...]";
+const USAGE: &str = "fluxbyte-peer serve --authorized-content MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE BIND CERT_PEM KEY_PEM TOKEN_FILE UPLOAD_BYTES MAX_CONNECTIONS [--discover PREFIX]\nfluxbyte-peer discover LOCAL_IPV4 PREFIX\nfluxbyte-peer fetch startup|all MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES [HTTPS_ORIGIN ...]";
 
 fn decode<const N: usize>(s: &str) -> Result<[u8; N], io::Error> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid hex");
@@ -36,12 +37,20 @@ fn token(path: &str) -> Result<ShareToken, Box<dyn std::error::Error>> {
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.first().map(String::as_str) == Some("discover") {
+        if a.len() != 3 { return Err(USAGE.into()); }
+        let lan = Lan::new(a[1].parse()?, a[2].parse()?)?;
+        let peers = discover(lan)?;
+        if peers.is_empty() { println!("No candidate peers found."); }
+        for peer in peers { println!("{peer} (unverified candidate; TLS credentials required)"); }
+        return Ok(());
+    }
     if a.len() < 13 { return Err(USAGE.into()); }
     let m = VerifiedManifest::verify(&read_limited(&a[2], MAX_MANIFEST)?,
         &Signature::from_bytes(&decode::<64>(&a[3])?),
         &VerifyingKey::from_bytes(&decode::<32>(&a[4])?)?, &a[5], a[6].parse()?)?;
     let cache = Cache::open(Path::new(&a[7]))?;
-    if a[0] == "serve" && a[1] == "--authorized-content" && a.len() == 14 {
+    if a[0] == "serve" && a[1] == "--authorized-content" && (a.len() == 14 || (a.len() == 16 && a[14] == "--discover")) {
         let addr: std::net::SocketAddr = a[8].parse()?;
         // Check before binding, even briefly.
         if !matches!(addr.ip(), std::net::IpAddr::V4(v) if v.is_private() || v.is_loopback()) || addr.port() == 0 {
@@ -54,8 +63,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("missing private key")?;
         let mut server = PeerServer::new(&m, cache, certs, key, token(&a[11])?, a[12].parse()?)?;
         let listener = TcpListener::bind(addr)?;
+        let max_connections: u32 = a[13].parse()?;
+        if !(1..=100_000).contains(&max_connections) { return Err("invalid connection allowance".into()); }
+        let advertisement = if a.len() == 16 {
+            let std::net::IpAddr::V4(ip) = addr.ip() else { return Err("IPv4 required".into()); };
+            let lan = Lan::new(ip, a[15].parse()?)?;
+            Some(Advertiser::start(lan, &listener)?)
+        } else { None };
         println!("Opt-in private peer session listening on {addr}; Ctrl-C to stop.");
-        server.serve(listener, a[13].parse()?)?;
+        if advertisement.is_some() { println!("LAN discovery enabled; endpoint hints are unauthenticated."); }
+        let result = server.serve(listener, max_connections);
+        drop(advertisement);
+        result?;
         println!("Session ended; {} payload bytes of allowance unused.", server.remaining_bytes());
     } else if a[0] == "fetch" && a.len() <= 28 {
         let selection = match a[1].as_str() {
