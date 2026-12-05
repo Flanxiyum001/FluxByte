@@ -33,6 +33,11 @@ fn private_ip(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v) if v.is_private() || v.is_loopback())
 }
 
+/// Explicit private mesh VPN address range. This is not proof of tunnel identity.
+pub fn overlay_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v) if v.octets()[0] == 100 && (64..=127).contains(&v.octets()[1]))
+}
+
 fn endpoint_ok(addr: SocketAddr) -> bool {
     private_ip(addr.ip()) && addr.port() != 0
 }
@@ -97,6 +102,14 @@ impl PeerSource {
         -> Result<Self, DeliveryError>
     {
         if !endpoint_ok(addr) { return Err(DeliveryError::Peer); }
+        Self::paired(addr, name, root, token)
+    }
+    /// Caller must independently configure and authenticate a private mesh VPN.
+    pub fn new_overlay(addr: SocketAddr, name: &str, root: CertificateDer<'static>, token: ShareToken) -> Result<Self, DeliveryError> {
+        if !overlay_ip(addr.ip()) || addr.port() == 0 { return Err(DeliveryError::Peer); }
+        Self::paired(addr, name, root, token)
+    }
+    fn paired(addr: SocketAddr, name: &str, root: CertificateDer<'static>, token: ShareToken) -> Result<Self, DeliveryError> {
         let name = ServerName::try_from(name.to_owned()).map_err(|_| DeliveryError::Peer)?;
         Ok(Self { addr, name, config: client_config(root)?, token })
     }
@@ -159,8 +172,9 @@ impl PeerServer {
 
     pub fn remaining_bytes(&self) -> u64 { self.remaining_bytes }
 
-    fn serve_one(&mut self, tcp: TcpStream) -> Result<(), DeliveryError> {
-        if !private_ip(tcp.peer_addr()?.ip()) { return Err(DeliveryError::Peer); }
+    fn serve_one(&mut self, tcp: TcpStream, recipient: Option<IpAddr>) -> Result<(), DeliveryError> {
+        let remote = tcp.peer_addr()?.ip();
+        if !recipient.map_or_else(|| private_ip(remote), |allowed| remote == allowed) { return Err(DeliveryError::Peer); }
         let connection = ServerConnection::new(self.config.clone()).map_err(|_| DeliveryError::Peer)?;
         let mut stream = StreamOwned::new(connection, DeadlineSocket::new(tcp));
         while stream.conn.is_handshaking() { stream.conn.complete_io(&mut stream.sock)?; }
@@ -196,11 +210,22 @@ impl PeerServer {
         if !private_ip(listener.local_addr()?.ip()) || max_connections == 0 || max_connections > MAX_CONNECTIONS {
             return Err(DeliveryError::Peer);
         }
+        self.serve_bounded(listener, max_connections, None)
+    }
+    /// WAN mode requires an explicit overlay bind address and one recipient.
+    pub fn serve_overlay(&mut self, listener: TcpListener, max_connections: u32, recipient: IpAddr) -> Result<(), DeliveryError> {
+        let local = listener.local_addr()?.ip();
+        if !overlay_ip(local) || !overlay_ip(recipient) || local == recipient || max_connections == 0 || max_connections > MAX_CONNECTIONS {
+            return Err(DeliveryError::Peer);
+        }
+        self.serve_bounded(listener, max_connections, Some(recipient))
+    }
+    fn serve_bounded(&mut self, listener: TcpListener, max_connections: u32, recipient: Option<IpAddr>) -> Result<(), DeliveryError> {
         for _ in 0..max_connections {
             if self.remaining_bytes == 0 { break; }
             let (tcp, _) = listener.accept()?;
             // Failures do not crash the service. Never log credentials or hashes.
-            let _ = self.serve_one(tcp);
+            let _ = self.serve_one(tcp, recipient);
         }
         Ok(())
     }
@@ -279,6 +304,19 @@ mod tests {
         assert_eq!(source.fetch(&chunk(b"boot")).unwrap(), b"boot");
         assert!(source.fetch(&chunk(b"boot")).is_err());
         assert_eq!(worker.join().unwrap(), 1);
+    }
+    #[test]
+    fn overlay_range_is_explicit_and_bounded() {
+        for ip in ["100.64.0.1", "100.127.255.254"] {
+            assert!(overlay_ip(ip.parse().unwrap()));
+            assert!(!endpoint_ok(format!("{ip}:443").parse().unwrap()));
+        }
+        for ip in ["100.63.0.1", "100.128.0.1", "8.8.8.8", "0.0.0.0", "127.0.0.1", "::1"] {
+            assert!(!overlay_ip(ip.parse().unwrap()));
+        }
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap().cert.der().clone();
+        assert!(PeerSource::new_overlay("100.64.0.2:7443".parse().unwrap(), "localhost", cert.clone(), token(7)).is_ok());
+        assert!(PeerSource::new_overlay("8.8.8.8:7443".parse().unwrap(), "localhost", cert, token(7)).is_err());
     }
     #[test]
     fn invalid_address_and_zero_token_rejected() {
