@@ -52,9 +52,13 @@ jobs:
             sleep 0.1
           done
           mountpoint -q "$mnt"
+          opts="$(findmnt -n -o OPTIONS --target "$mnt")"
+          for option in ro noexec nosuid nodev; do
+            grep -Eq "(^|,)$option(,|$)" <<< "$opts"
+          done
           test "$(timeout 15 cat "$mnt/assets/hello.txt")" = "Hello from FluxByte!"
           test "$(timeout 15 stat -c '%s' "$mnt/assets/deferred.bin")" = 4194304
-          ! grep -q 'fetching 4194304 bytes' "$log"
+          if grep -q 'fetching 4194304 bytes' "$log"; then exit 1; fi
           test "$(timeout 15 head -c 1 "$mnt/assets/deferred.bin")" = X
           grep -q 'fetching 4194304 bytes' "$log"
           if (echo forbidden > "$mnt/assets/new.txt"); then exit 1; fi
