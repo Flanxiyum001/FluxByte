@@ -38,7 +38,7 @@ impl Filesystem for Adapter {
             Ok(info)=>reply.entry(&TTL,&self.attr(info),0),Err(e)=>reply.error(errno(e))
         }
     }
-    fn getattr(&mut self,_:&Request<'_>,ino:u64,reply:ReplyAttr) {
+    fn getattr(&mut self,_:&Request<'_>,ino:u64,_fh:Option<u64>,reply:ReplyAttr) {
         match self.vfs.info(ino) {Ok(info)=>reply.attr(&TTL,&self.attr(info)),Err(e)=>reply.error(errno(e))}
     }
     fn open(&mut self,_:&Request<'_>,ino:u64,flags:i32,reply:ReplyOpen) {
