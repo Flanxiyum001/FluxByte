@@ -39,10 +39,35 @@ Operations: fetch, peer-fetch, peer-serve, mount-linux, mount-windows. Peer oper
 
 Use a dedicated existing private directory named fluxbyte-cache, containing only regular lowercase BLAKE3-named chunk files. Known platform path components and common platform origin domains are rejected as additional guards. These lists are deliberately not claimed to be exhaustive; aliases, custom locations and other providers are possible. On Unix, use mode 0700 for cache and 0600 for approval. On Windows, manually ensure owner-only access before testing; ACL verification and local race hardening remain incomplete. Do not run elevated or use real accounts for development tests.
 
+## Signed registry and durable rollback checks
+
+The local approval alone is insufficient. A separately provisioned, trusted independent-content authority must sign a short-lived registry of BLAKE3 digests of exact local approval file bytes. No production authority key is bundled. Never provision trust from the package, peer, or download origin. The operator must establish the authority's identity and authorization out of band. The development setup uses four absolute environment paths:
+
+- FLUXBYTE_REGISTRY: raw UTF-8 registry JSON.
+- FLUXBYTE_REGISTRY_SIGNATURE: detached raw 64-byte Ed25519 signature over the ASCII domain prefix fluxbyte-approval-registry-v1 followed by a NUL byte, then exact registry bytes.
+- FLUXBYTE_AUTHORITY_KEY: independently trusted raw 32-byte Ed25519 verifying key encoded as exactly 64 hex characters, no newline.
+- FLUXBYTE_POLICY_STATE: existing dedicated private directory named fluxbyte-policy-state, separate from the cache; mode 0700 on Unix and manually provisioned owner-only ACL on Windows.
+
+Registry example (not a valid live grant):
+
+```json
+{
+  "schema": 1,
+  "sequence": 1,
+  "issued_unix": 0,
+  "expires_unix": 0,
+  "approval_digests": []
+}
+```
+
+The signed registry expires within 24 hours of issue. A new sequence that omits an approval revokes it for subsequent operations as soon as the new registry is observed. Until a fresh registry is supplied, the old grant may remain usable only until its expiration at session startup. There is no background registry polling or interruption of active transfers or mounted drives yet. Stop running sessions immediately when permission is withdrawn. The experimental desktop inherits these authority/state settings from its trusted launch environment; end users must not provision their own platform grants.
+
+The ledger records the authority fingerprint, highest observed registry sequence and digest, latest observed time, and highest accepted version and manifest digest per package. Lower sequences, changed bytes at the same sequence, older versions, changed manifests at the same version, a backward clock relative to the ledger, and authority substitution within the same ledger fail closed. Writes use a lock and atomic replacement; Unix also syncs the directory. A lock left after a crash requires manual recovery after verifying no process is writing. Keep the same private state directory across launches, upgrades and cache changes. Do not delete the ledger to resolve an authorization error. Initial state creation is trust-on-first-use; local administrators, compromised user accounts, state deletion/replacement, alternate state directories, and compromised signing authorities are outside this protection. No hardware-backed anti-rollback or trusted clock is claimed. Authority rotation, automatic registry retrieval and safe revocation of active sessions require further design.
+
 ## Integration review and release gates
 
 A future title-specific integration requires written approval from the game publisher and relevant distributor/anti-cheat provider as applicable, documented official APIs, title/version-specific redistribution and entitlement rules, revocation and rollback protection, data minimization, an isolated test environment, security and legal review, and a publisher-approved test plan. Do not test on live player accounts. Unknown titles, stores, permissions or policy states stay unsupported. No stealth, process scanning, hooking, injection, executable rewriting, launcher automation, account sharing or credential collection.
 
 The low-level Rust SDK remains a general-purpose developer API; the CLI local approval gate is not a sandbox or a license enforcement system for arbitrary code linking the SDK. Independent publisher integration must implement its own entitlement and distribution controls. The current release is not approved for protected or commercial game accounts; no ban-free guarantee is possible. A passing CI run is not platform approval.
 
-Outstanding: independently signed/revocable publisher approval registry, persistent rollback protections, cache ACL verification on Windows, secure signed updater/release artifacts, reviewed Cargo.lock, independent security/legal review, real-world network testing and platform-specific approvals. Until these are complete, distribute only as an experimental independent-content prototype.
+Outstanding: production trust-root provisioning and key rotation, live revocation and automatic registry refresh, stronger rollback-state isolation, cache ACL verification on Windows, secure signed updater/release artifacts, reviewed Cargo.lock, independent security/legal review, real-world network testing and platform-specific approvals. Until these are complete, distribute only as an experimental independent-content prototype.
