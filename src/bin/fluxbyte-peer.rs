@@ -154,7 +154,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
         }
-        let mut pool = SourcePool::new(sources, workers)?;
+        let mut pool = SourcePool::new(sources, workers)?.with_operator_payload_rate()?;
         if adaptive{pool=pool.with_adaptive_window();}
         let live = approval.live_guard(&m);
         let result = pool.deliver_observed(&m, &cache, selection, a[12].parse()?, &|| live.stopped(), |_| {});
