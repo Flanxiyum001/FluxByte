@@ -102,7 +102,8 @@ mod tests{
         });
         assert!(start.elapsed()>=Duration::from_millis(125));
         let flag=AtomicBool::new(true);
-        let mut reader=PacedReader::new(b"secret".as_slice(),&rate,&||flag.load(Ordering::Acquire));
+        let stop=||flag.load(Ordering::Acquire);
+        let mut reader=PacedReader::new(b"secret".as_slice(),&rate,&stop);
         let mut out=[0;6];
         assert!(reader.read(&mut out).is_err());
         assert_eq!(out,[0;6]);
