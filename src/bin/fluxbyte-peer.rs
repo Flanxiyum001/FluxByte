@@ -6,7 +6,7 @@ use fluxbyte::parallel::{Source, SourcePool, DEFAULT_WORKERS};
 use fluxbyte::peer::{PeerServer, PeerSource, ShareToken, overlay_ip};
 use fluxbyte::discovery::{Advertiser, Lan, discover};
 use fluxbyte::{VerifiedManifest, MAX_MANIFEST};
-use fluxbyte::policy::{Approval, CacheSession};
+use fluxbyte::policy::Approval;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::net::TcpListener;
@@ -63,7 +63,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let approval = Approval::load()?;
     approval.authorize(&m, &bytes, &publisher_key, operation, Path::new(&a[7]), a[12].parse()?)?;
     approval.peer(&a[8])?;
-    let _lease = CacheSession::acquire(Path::new(&a[7]))?;
+    let _lease = approval.cache_session(Path::new(&a[7]), a[12].parse()?)?;
     let cache = Cache::open(Path::new(&a[7]))?;
     if a[0] == "serve" && a[1] == "--authorized-content" && (a.len() == 14 || (a.len() == 16 && matches!(a[14].as_str(), "--discover" | "--overlay"))) {
         let addr: std::net::SocketAddr = a[8].parse()?;
