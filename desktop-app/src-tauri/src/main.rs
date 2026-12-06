@@ -5,7 +5,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fluxbyte::{Chunk, Manifest, VerifiedManifest, MAX_MANIFEST};
 use fluxbyte::delivery::{Cache, ChunkSource, DeliveryError, HttpsSource, Selection};
 use fluxbyte::parallel::{Source, SourcePool, DEFAULT_WORKERS};
-use fluxbyte::policy::{Approval, CacheSession, LiveApproval};
+use fluxbyte::policy::{Approval, LiveApproval};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, io::Read, path::{Path,PathBuf},
     sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
@@ -141,7 +141,7 @@ fn external(shared:&Shared,path:&Path,selection:Selection)->JobResult {
     for origin in &p.origins { approval.origin(origin)?; }
     let sources=p.origins.iter().map(|s| HttpsSource::new(s).map(|source|Box::new(source) as Source))
         .collect::<Result<Vec<_>,_>>()?;
-    let _lease=CacheSession::acquire(&p.cache)?;
+    let _lease=approval.cache_session(&p.cache,p.max_missing_bytes)?;
     let live=approval.live_guard(&manifest);
     let cache=Cache::open(&p.cache)?;
     deliver(shared,&manifest,&cache,sources,selection,p.max_missing_bytes,Some(&live))
