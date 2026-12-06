@@ -107,6 +107,7 @@ pub struct PeerSource {
     name: ServerName<'static>,
     config: Arc<ClientConfig>,
     token: ShareToken,
+    expected_leaf:Option<String>,
 }
 impl PeerSource {
     /// Only explicit IPv4 private/loopback addresses. The dedicated trust
@@ -130,11 +131,13 @@ impl PeerSource {
             || permit.token_blake3!=blake3::hash(token.0.as_ref()).to_hex().as_str(){
             return Err(DeliveryError::Peer);
         }
-        Self::paired(permit.server,name,root,token)
+        let mut source=Self::paired(permit.server,name,root,token)?;
+        source.expected_leaf=Some(permit.server_cert_blake3.clone());
+        Ok(source)
     }
     fn paired(addr: SocketAddr, name: &str, root: CertificateDer<'static>, token: ShareToken) -> Result<Self, DeliveryError> {
         let name = ServerName::try_from(name.to_owned()).map_err(|_| DeliveryError::Peer)?;
-        Ok(Self { addr, name, config: client_config(root)?, token })
+        Ok(Self { addr, name, config: client_config(root)?, token,expected_leaf:None })
     }
 }
 impl ChunkSource for PeerSource {
@@ -151,6 +154,10 @@ impl ChunkSource for PeerSource {
             stream.conn.complete_io(&mut stream.sock)?;
         }
         if stream.conn.alpn_protocol() != Some(ALPN) { return Err(DeliveryError::Peer); }
+        if let Some(expected)=self.expected_leaf.as_deref(){
+            let leaf=stream.conn.peer_certificates().and_then(|chain|chain.first()).ok_or(DeliveryError::Peer)?;
+            if blake3::hash(leaf.as_ref()).to_hex().as_str()!=expected{return Err(DeliveryError::Peer);}
+        }
         stream.write_all(MAGIC)?;
         stream.write_all(self.token.0.as_ref())?;
         stream.write_all(chunk.hash.as_bytes())?;
@@ -375,6 +382,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         stopped.store(true,Ordering::Release);
         assert!(matches!(worker.join().unwrap(),Err(DeliveryError::Cancelled)));
+    }
+    #[test]
+    fn direct_leaf_pin_is_checked_before_token_is_sent(){
+        let (mut source,root,_,worker)=fixture(4,1);
+        source.expected_leaf=Some(blake3::hash(root.as_ref()).to_hex().to_string());
+        assert_eq!(source.fetch(&chunk(b"boot")).unwrap(),b"boot");
+        assert_eq!(worker.join().unwrap(),0);
+        let (mut source,_,_,worker)=fixture(4,1);
+        source.expected_leaf=Some("0".repeat(64));
+        assert!(source.fetch(&chunk(b"boot")).is_err());
+        assert_eq!(worker.join().unwrap(),4);
     }
     #[test]
     fn loopback_tls_transfer_and_cache() {
