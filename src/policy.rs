@@ -185,9 +185,17 @@ impl Approval {
     pub fn peer(&self, endpoint: &str) -> Result<(), PolicyError> {
         if self.peer_endpoints.iter().any(|v| v == endpoint) { Ok(()) } else { Err(PolicyError::Endpoint) }
     }
-    /// The approval's exact bytes must already have passed authorize().
+    /// Issue an exact pairing only after the full signed grant is authorized.
     /// Direct WAN is disabled for every existing approval without this field.
-    pub fn direct_wan(&self,server:std::net::SocketAddr,recipient:Option<std::net::IpAddr>,
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct_wan(&self,manifest:&VerifiedManifest,bytes:&[u8],key:&VerifyingKey,
+        cache:&Path,budget:u64,server:std::net::SocketAddr,recipient:Option<std::net::IpAddr>,
+        cert:&[u8],token:&[u8;32],serving:bool)->Result<DirectWanPermit,PolicyError>{
+        let permit=self.direct_wan_pairing(server,recipient,cert,token,serving)?;
+        self.authorize(manifest,bytes,key,if serving{"peer-serve"}else{"peer-fetch"},cache,budget)?;
+        Ok(permit)
+    }
+    fn direct_wan_pairing(&self,server:std::net::SocketAddr,recipient:Option<std::net::IpAddr>,
         cert:&[u8],token:&[u8;32],serving:bool)->Result<DirectWanPermit,PolicyError>{
         let g=self.direct_wan.as_ref().ok_or_else(denied)?;
         let op=if serving {"peer-serve"}else{"peer-fetch"};
@@ -258,16 +266,16 @@ mod tests {
         let server="45.33.32.1:7443".parse().unwrap();
         let recipient="46.33.32.1".parse().unwrap();
         let token=[7;32];let cert=b"fixture";
-        assert!(p.direct_wan(server,Some(recipient),cert,&token,true).is_err());
+        assert!(p.direct_wan_pairing(server,Some(recipient),cert,&token,true).is_err());
         p.peer_endpoints=vec!["45.33.32.1:7443".into(),"46.33.32.1".into()];
         p.direct_wan=Some(DirectWanGrant{server,recipient,server_cert_blake3:blake3::hash(cert).to_hex().to_string(),token_blake3:blake3::hash(&token).to_hex().to_string()});
-        assert!(p.direct_wan(server,Some(recipient),cert,&token,true).is_ok());
-        assert!(p.direct_wan(server,Some(recipient),b"wrong",&token,true).is_err());
-        assert!(p.direct_wan(server,Some(recipient),cert,&[8;32],true).is_err());
-        assert!(p.direct_wan(server,Some("46.33.32.2".parse().unwrap()),cert,&token,true).is_err());
-        assert!(p.direct_wan(server,None,cert,&token,false).is_err());
+        assert!(p.direct_wan_pairing(server,Some(recipient),cert,&token,true).is_ok());
+        assert!(p.direct_wan_pairing(server,Some(recipient),b"wrong",&token,true).is_err());
+        assert!(p.direct_wan_pairing(server,Some(recipient),cert,&[8;32],true).is_err());
+        assert!(p.direct_wan_pairing(server,Some("46.33.32.2".parse().unwrap()),cert,&token,true).is_err());
+        assert!(p.direct_wan_pairing(server,None,cert,&token,false).is_err());
         p.distribution = "steam".into();
-        assert!(p.direct_wan(server,Some(recipient),cert,&token,true).is_err());
+        assert!(p.direct_wan_pairing(server,Some(recipient),cert,&token,true).is_err());
         assert!(p.check(&m,&bytes,&vk,"peer-serve",4,100).is_err());
     }
     #[test]
