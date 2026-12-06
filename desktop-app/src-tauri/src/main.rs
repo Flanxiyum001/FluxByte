@@ -11,6 +11,7 @@ use std::{collections::HashMap, fs, io::Read, path::{Path,PathBuf},
     sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use tauri::{Manager, State};
 mod queue;
+mod catalog;
 type QueueState = Arc<Result<Mutex<queue::Store>, String>>;
 
 type JobResult = Result<(), Box<dyn std::error::Error>>;
@@ -50,6 +51,7 @@ struct AppState {
     // Captured once from the trusted launch environment, never from the WebView.
     profile: Option<PathBuf>,
     queue: QueueState,
+    catalog: Option<catalog::Config>,
 }
 
 #[derive(Deserialize)]
@@ -140,11 +142,13 @@ fn checked_profile(path:&Path,expected:Option<&str>)->Result<Vec<u8>,Box<dyn std
     }
     Ok(bytes)
 }
-fn external(shared:&Shared,path:&Path,selection:Selection,expected:Option<&str>)->JobResult {
-    let p:Profile=serde_json::from_slice(&checked_profile(path,expected)?)?;
+fn external(shared:&Shared,path:&Path,selection:Selection,expected:Option<&str>,catalog:&catalog::Config)->JobResult {
+    let profile_bytes=checked_profile(path,expected)?;
+    let p:Profile=serde_json::from_slice(&profile_bytes)?;
     let bytes=read_limited(&p.manifest,MAX_MANIFEST as u64)?;
     let key=VerifyingKey::from_bytes(&hex::<32>(&p.publisher_key)?)?;
     let signature=Signature::from_bytes(&hex::<64>(&p.signature)?);
+    catalog.check(&p.package,&profile_bytes,&key,&bytes)?;
     let manifest=VerifiedManifest::verify(&bytes,&signature,&key,&p.package,p.minimum_version)?;
     let approval=Approval::load()?;
     approval.authorize(&manifest,&bytes,&key,"fetch",&p.cache,p.max_missing_bytes)?;
@@ -164,7 +168,12 @@ fn status(state:State<'_,AppState>)->Result<Snapshot,String> {
 }
 
 #[tauri::command]
-fn provisioned(state:State<'_,AppState>)->bool { state.profile.is_some() }
+fn provisioned(state:State<'_,AppState>)->bool { state.profile.is_some() && state.catalog.is_some() }
+
+#[tauri::command]
+fn catalog_list(state:State<'_,AppState>)->Result<Vec<catalog::Entry>,String> {
+    match &state.catalog {Some(c)=>c.entries(),None=>Ok(Vec::new())}
+}
 
 #[tauri::command]
 fn cancel(state:State<'_,AppState>)->Result<(),String> {
@@ -190,6 +199,7 @@ fn queue_add(state:State<'_,AppState>,mode:String,selection:String)->Result<queu
     let digest=match mode.as_str() {
         "demo"=>None,
         "independent"=>{
+            if state.catalog.is_none() {return Err("No signed catalog configured".into());}
             let path=state.profile.as_deref().ok_or("No trusted independent package provisioned")?;
             let bytes=checked_profile(path,None).map_err(|e|e.to_string())?;
             Some(blake3::hash(&bytes).to_hex().to_string())
@@ -226,9 +236,10 @@ fn start_transfer(state:&AppState,mut mode:String,mut selection:String,queue_id:
         "startup"=>Selection::Startup,"all"=>Selection::All,_=>return Err("Unknown selection".into())
     };
     if !matches!(mode.as_str(),"demo"|"independent") { return Err("Unsupported content".into()); }
-    if mode=="independent" && state.profile.is_none() { return Err("No trusted independent package provisioned".into()); }
+    if mode=="independent" && (state.profile.is_none() || state.catalog.is_none()) { return Err("Trusted profile and signed catalog required".into()); }
     let cache=Arc::clone(&state.demo_cache);
     let profile=state.profile.clone();
+    let catalog=state.catalog.clone();
     let queue=Arc::clone(&state.queue);
     shared.cancel.store(false,Ordering::Release);
     *status=Snapshot{phase:"running",queue_id,mode:mode.clone(),selection,..Snapshot::default()};
@@ -240,7 +251,7 @@ fn start_transfer(state:&AppState,mut mode:String,mut selection:String,queue_id:
                 let (manifest,sources)=demo_fixture()?;
                 deliver(&worker,&manifest,&Cache::open(cache.path())?,sources,selected,manifest.total_bytes(),None)
             } else {
-                external(&worker,profile.as_deref().ok_or("No profile")?,selected,digest.as_deref())
+                external(&worker,profile.as_deref().ok_or("No profile")?,selected,digest.as_deref(),catalog.as_ref().ok_or("No signed catalog")?)
             }
         }));
         if let Ok(mut s)=worker.status.lock() {
@@ -275,10 +286,10 @@ fn main() {
             .and_then(|dir|queue::Store::open(&dir)).map(Mutex::new);
         app.manage(AppState{shared:Arc::new(Shared::default()),demo_cache:Arc::new(demo_cache),
             profile:std::env::var_os("FLUXBYTE_DESKTOP_PROFILE").map(PathBuf::from),
-            queue:Arc::new(queue)});
+            queue:Arc::new(queue),catalog:catalog::Config::from_env()});
         Ok(())
     })
-        .invoke_handler(tauri::generate_handler![status,provisioned,start,cancel,queue_list,queue_add,queue_remove,queue_start])
+        .invoke_handler(tauri::generate_handler![status,provisioned,start,cancel,queue_list,queue_add,queue_remove,queue_start,catalog_list])
         .run(tauri::generate_context!()).expect("Unable to start FluxByte desktop");
 }
 
