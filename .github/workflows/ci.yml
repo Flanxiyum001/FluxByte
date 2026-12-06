@@ -216,6 +216,16 @@ jobs:
               $p.Refresh()
               if ($p.HasExited) { throw 'Desktop exited during demo' }
               $window = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+              # UIA can acknowledge Invoke before the renderer dispatches the click.
+              # Retry only while the original enabled Overview button still exists;
+              # never restart an accepted transfer or bypass the native GUI.
+              if ($i -in @(4, 12, 24)) {
+                $stillIdle = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
+                if ($null -ne $stillIdle -and $stillIdle.Current.IsEnabled) {
+                  Write-Host 'Overview remains idle; retrying native UIA invocation.'
+                  $stillIdle.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                }
+              }
               $message = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $doneCondition)
               $percent = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $percentCondition)
               if ($null -ne $message -and $null -eq $percent) {
