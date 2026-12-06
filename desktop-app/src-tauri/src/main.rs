@@ -4,6 +4,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fluxbyte::{Chunk, Manifest, VerifiedManifest, MAX_MANIFEST};
 use fluxbyte::delivery::{Cache, ChunkSource, DeliveryError, HttpsSource, Selection};
+use fluxbyte::bandwidth::PayloadRate;
 use fluxbyte::parallel::{Source, SourcePool, DEFAULT_WORKERS};
 use fluxbyte::policy::{Approval, LiveApproval};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ use std::{collections::HashMap, fs, io::Read, path::{Path,PathBuf},
 use tauri::{Manager, State};
 mod queue;
 mod catalog;
+mod rate_settings;
+use rate_settings::RateSettings;
 type QueueState = Arc<Result<Mutex<queue::Store>, String>>;
 
 type JobResult = Result<(), Box<dyn std::error::Error>>;
@@ -52,6 +55,7 @@ struct AppState {
     profile: Option<PathBuf>,
     queue: QueueState,
     catalog: Option<catalog::Config>,
+    rate: Mutex<Result<RateSettings,String>>,
 }
 
 #[derive(Deserialize)]
@@ -107,7 +111,7 @@ fn demo_fixture()->Result<(VerifiedManifest,Vec<Source>),Box<dyn std::error::Err
     Ok((manifest,vec![Box::new(Demo(data))]))
 }
 
-fn deliver(shared:&Shared,manifest:&VerifiedManifest,cache:&Cache,sources:Vec<Source>,selection:Selection,budget:u64,live:Option<&LiveApproval<'_>>)->JobResult {
+fn deliver(shared:&Shared,manifest:&VerifiedManifest,cache:&Cache,sources:Vec<Source>,selection:Selection,budget:u64,live:Option<&LiveApproval<'_>>,rate_kib:Option<u64>)->JobResult {
     {
         let mut s=shared.status.lock().map_err(|_| "State unavailable")?;
         s.total_bytes=match selection {Selection::Startup=>manifest.startup_bytes(),Selection::All=>manifest.total_bytes()};
@@ -117,7 +121,10 @@ fn deliver(shared:&Shared,manifest:&VerifiedManifest,cache:&Cache,sources:Vec<So
     let mut pool=SourcePool::new(sources,DEFAULT_WORKERS)?;
     // External transfers adapt within the existing worker ceiling. The
     // offline demo keeps deterministic fixed scheduling.
-    if live.is_some(){pool=pool.with_adaptive_window().with_operator_payload_rate()?;}
+    if live.is_some(){
+        pool=pool.with_adaptive_window();
+        if let Some(rate)=rate_kib{pool=pool.with_payload_rate(PayloadRate::new(rate)?);}
+    }
     let started=Instant::now();
     let result=pool.deliver_observed(manifest,cache,selection,budget,&|| {
         shared.cancel.load(Ordering::Acquire) || live.is_some_and(|grant|grant.stopped())
@@ -145,7 +152,7 @@ fn checked_profile(path:&Path,expected:Option<&str>)->Result<Vec<u8>,Box<dyn std
     }
     Ok(bytes)
 }
-fn external(shared:&Shared,path:&Path,selection:Selection,expected:Option<&str>,catalog:&catalog::Config)->JobResult {
+fn external(shared:&Shared,path:&Path,selection:Selection,expected:Option<&str>,catalog:&catalog::Config,rate_kib:Option<u64>)->JobResult {
     let profile_bytes=checked_profile(path,expected)?;
     let p:Profile=serde_json::from_slice(&profile_bytes)?;
     let bytes=read_limited(&p.manifest,MAX_MANIFEST as u64)?;
@@ -162,7 +169,7 @@ fn external(shared:&Shared,path:&Path,selection:Selection,expected:Option<&str>,
     let _lease=approval.cache_session(&p.cache,p.max_missing_bytes)?;
     let live=approval.live_guard(&manifest);
     let cache=Cache::open(&p.cache)?;
-    deliver(shared,&manifest,&cache,sources,selection,p.max_missing_bytes,Some(&live))
+    deliver(shared,&manifest,&cache,sources,selection,p.max_missing_bytes,Some(&live),rate_kib)
 }
 
 #[tauri::command]
@@ -176,6 +183,21 @@ fn provisioned(state:State<'_,AppState>)->bool { state.profile.is_some() && stat
 #[tauri::command]
 fn catalog_list(state:State<'_,AppState>)->Result<Vec<catalog::Entry>,String> {
     match &state.catalog {Some(c)=>c.entries(),None=>Ok(Vec::new())}
+}
+
+#[tauri::command]
+fn rate_get(state:State<'_,AppState>)->Result<RateSettings,String>{
+    state.rate.lock().map_err(|_|"Download settings unavailable".to_string())?.clone()
+}
+#[tauri::command]
+fn rate_set(state:State<'_,AppState>,rate_kib:Option<u64>)->Result<RateSettings,String>{
+    // Same lock ordering as start_transfer; capture one immutable rate per job.
+    let status=state.shared.status.lock().map_err(|_|"State unavailable")?;
+    if matches!(status.phase,"running"|"stopping"){return Err("Stop the active transfer before changing its rate".into());}
+    let mut guard=state.rate.lock().map_err(|_|"Download settings unavailable")?;
+    let settings=guard.as_mut().map_err(|e|e.clone())?;
+    settings.select(rate_kib)?;
+    Ok(*settings)
 }
 
 #[tauri::command]
@@ -240,6 +262,9 @@ fn start_transfer(state:&AppState,mut mode:String,mut selection:String,queue_id:
     };
     if !matches!(mode.as_str(),"demo"|"independent") { return Err("Unsupported content".into()); }
     if mode=="independent" && (state.profile.is_none() || state.catalog.is_none()) { return Err("Trusted profile and signed catalog required".into()); }
+    let rate_kib=if mode=="independent" {
+        state.rate.lock().map_err(|_|"Download settings unavailable")?.as_ref().map_err(|e|e.clone())?.effective_kib
+    }else{None};
     let cache=Arc::clone(&state.demo_cache);
     let profile=state.profile.clone();
     let catalog=state.catalog.clone();
@@ -252,9 +277,9 @@ fn start_transfer(state:&AppState,mut mode:String,mut selection:String,queue_id:
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->JobResult {
             if mode=="demo" {
                 let (manifest,sources)=demo_fixture()?;
-                deliver(&worker,&manifest,&Cache::open(cache.path())?,sources,selected,manifest.total_bytes(),None)
+                deliver(&worker,&manifest,&Cache::open(cache.path())?,sources,selected,manifest.total_bytes(),None,None)
             } else {
-                external(&worker,profile.as_deref().ok_or("No profile")?,selected,digest.as_deref(),catalog.as_ref().ok_or("No signed catalog")?)
+                external(&worker,profile.as_deref().ok_or("No profile")?,selected,digest.as_deref(),catalog.as_ref().ok_or("No signed catalog")?,rate_kib)
             }
         }));
         if let Ok(mut s)=worker.status.lock() {
@@ -289,10 +314,11 @@ fn main() {
             .and_then(|dir|queue::Store::open(&dir)).map(Mutex::new);
         app.manage(AppState{shared:Arc::new(Shared::default()),demo_cache:Arc::new(demo_cache),
             profile:std::env::var_os("FLUXBYTE_DESKTOP_PROFILE").map(PathBuf::from),
-            queue:Arc::new(queue),catalog:catalog::Config::from_env()});
+            queue:Arc::new(queue),catalog:catalog::Config::from_env(),
+            rate:Mutex::new(RateSettings::from_operator(std::env::var_os("FLUXBYTE_DOWNLOAD_RATE_KIB").as_deref()))});
         Ok(())
     })
-        .invoke_handler(tauri::generate_handler![status,provisioned,start,cancel,queue_list,queue_add,queue_remove,queue_start,catalog_list])
+        .invoke_handler(tauri::generate_handler![status,provisioned,start,cancel,queue_list,queue_add,queue_remove,queue_start,catalog_list,rate_get,rate_set])
         .run(tauri::generate_context!()).expect("Unable to start FluxByte desktop");
 }
 
@@ -305,12 +331,12 @@ mod tests {
         let cache=Cache::open(dir.path()).unwrap();
         let shared=Shared::default();
         let (m,s)=demo_fixture().unwrap();
-        deliver(&shared,&m,&cache,s,Selection::Startup,m.total_bytes(),None).unwrap();
+        deliver(&shared,&m,&cache,s,Selection::Startup,m.total_bytes(),None,None).unwrap();
         let first=shared.status.lock().unwrap().clone();
         assert_eq!(first.verified_bytes,1024*1024);
         assert_eq!(first.stored_bytes,1024*1024);
         let (m,s)=demo_fixture().unwrap();
-        deliver(&shared,&m,&cache,s,Selection::All,m.total_bytes(),None).unwrap();
+        deliver(&shared,&m,&cache,s,Selection::All,m.total_bytes(),None,None).unwrap();
         let final_state=shared.status.lock().unwrap().clone();
         assert_eq!(final_state.verified_bytes,4*1024*1024);
         assert_eq!(final_state.cache_hit_bytes,1024*1024);
@@ -333,7 +359,7 @@ mod tests {
         let shared=Shared::default();
         shared.cancel.store(true,Ordering::Release);
         let (m,s)=demo_fixture().unwrap();
-        assert!(deliver(&shared,&m,&cache,s,Selection::All,m.total_bytes(),None).is_err());
+        assert!(deliver(&shared,&m,&cache,s,Selection::All,m.total_bytes(),None,None).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(),0);
     }
 }
