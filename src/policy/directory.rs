@@ -231,6 +231,17 @@ mod tests{
         assert!(select(&d,&p,cert,&token).is_err());
     }
     #[test]
+    fn expired_discovered_peer_is_sticky(){
+        let now=registry::now_unix().unwrap();
+        let peer=DiscoveredPeer{permit:DirectWanPermit{
+            server:"45.33.32.1:7443".parse().unwrap(),recipient:"46.33.32.1".parse().unwrap(),
+            server_cert_blake3:"a".repeat(64),token_blake3:"b".repeat(64),serving:false},
+            observed_unix:now,expires_unix:now+300,deadline:Instant::now(),stopped:AtomicBool::new(false)};
+        assert!(peer.stopped());
+        assert!(peer.stopped.load(Ordering::Acquire));
+        assert!(peer.stopped());
+    }
+    #[test]
     fn envelope_bounds_and_exact_signed_bytes(){
         let (raw,sig,key)=signed(&fixture());
         let hex=sig.to_bytes().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
