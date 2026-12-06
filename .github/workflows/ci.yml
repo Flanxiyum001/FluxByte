@@ -189,6 +189,7 @@ jobs:
           Add-Type -AssemblyName UIAutomationTypes
           # No independent profile, credentials or network sources in GUI CI.
           Remove-Item Env:FLUXBYTE_DESKTOP_PROFILE -ErrorAction SilentlyContinue
+          $env:FLUXBYTE_DOWNLOAD_RATE_KIB = '4096'
           $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--force-renderer-accessibility'
           $p = Start-Process -FilePath $exe -PassThru
           try {
@@ -253,6 +254,31 @@ jobs:
               throw 'Offline GUI demo did not report verified completion'
             }
             Write-Host 'Native GUI startup, offline demo invocation and verified completion passed.'
+            # Exercise the actual settings WebView and native command round-trip.
+            function Find-NamedElement([string]$name) {
+              $p.Refresh()
+              if ($p.HasExited) { throw 'Desktop exited during bandwidth settings test' }
+              $w = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+              $c = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $name)
+              return $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c)
+            }
+            function Invoke-Until([string]$action, [string]$expected) {
+              for ($i=0; $i -lt 40; $i++) {
+                if ($null -ne (Find-NamedElement $expected)) { return }
+                if ($i -in @(0,4,12,24)) {
+                  $control = Find-NamedElement $action
+                  if ($null -ne $control -and $control.Current.IsEnabled) {
+                    $control.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                  }
+                }
+                Start-Sleep -Milliseconds 500
+              }
+              throw "Native GUI did not show '$expected' after '$action'"
+            }
+            Invoke-Until 'Settings' 'Download rate 4096 KiB/s'
+            Invoke-Until 'Apply download limit' 'Download rate 2048 KiB/s'
+            Invoke-Until 'Use operator default' 'Download rate 4096 KiB/s'
+            Write-Host 'Native GUI bandwidth setting apply and operator reset passed.'
           } finally {
             if (-not $p.HasExited) {
               $null = $p.CloseMainWindow()

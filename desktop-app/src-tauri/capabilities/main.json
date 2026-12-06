@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "Only four narrow native delivery commands; no generic system permissions or remote access.",
+  "description": "Explicit local delivery, queue, catalog and rate preference commands; no generic system or remote access.",
   "windows": [
     "main"
   ],
@@ -8,6 +8,13 @@
     "allow-status",
     "allow-provisioned",
     "allow-start",
-    "allow-cancel"
+    "allow-cancel",
+    "allow-queue-list",
+    "allow-queue-add",
+    "allow-queue-remove",
+    "allow-queue-start",
+    "allow-catalog-list",
+    "allow-rate-get",
+    "allow-rate-set"
   ]
 }

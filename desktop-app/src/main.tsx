@@ -8,6 +8,7 @@ type Snapshot = {
   total_bytes: number; startup_bytes: number; stored_bytes: number;
   cache_hit_bytes: number; verified_rate: number; eta_seconds: number | null; message: string;
 };
+type RateSettings = {operator_limit_kib:number|null;selected_kib:number|null;effective_kib:number|null};
 type CatalogEntry = {package:string; publisher:string; title:string; distribution:string};
 type QueueEntry = {id:number; mode:"demo"|"independent"; selection:"startup"|"all"; profile_digest:string|null};
 const initial: Snapshot = {phase:"idle",queue_id:null, mode:"", selection:"", verified_bytes:0,
@@ -30,6 +31,10 @@ function App() {
   const [queueBusy,setQueueBusy]=useState(false);
   const [catalog,setCatalog]=useState<CatalogEntry[]>([]);
   const [catalogError,setCatalogError]=useState("");
+  const [rate,setRate]=useState<RateSettings|null>(null);
+  const [rateInput,setRateInput]=useState("2048");
+  const [rateError,setRateError]=useState("");
+  const [rateBusy,setRateBusy]=useState(false);
   const busy=starting || snapshot.phase==="running" || snapshot.phase==="stopping";
   useEffect(()=>{
     let active=true;
@@ -55,6 +60,18 @@ function App() {
     void poll();
     return()=>{active=false;clearTimeout(timer);};
   },[]);
+  useEffect(()=>{
+    if(page!=="Settings"||!online)return;
+    let active=true;
+    void invoke<RateSettings>("rate_get").then(s=>{if(active){setRate(s);setRateInput(String(s.selected_kib??Math.min(2048,s.operator_limit_kib??2048)));setRateError("");}}).catch(e=>{if(active){setRate(null);setRateError(String(e));}});
+    return()=>{active=false;};
+  },[page,online]);
+  async function saveRate(rateKib:number|null){
+    setRateBusy(true);setRateError("");
+    try{setRate(await invoke<RateSettings>("rate_set",{rateKib}));}
+    catch(e){setRateError(String(e));}
+    finally{setRateBusy(false);}
+  }
   async function start(mode:"demo"|"independent", selection:"startup"|"all") {
     setError("");setStarting(true);setPage("Downloads");
     try {await invoke("start",{mode,selection});setSnapshot(await invoke<Snapshot>("status"));}
@@ -114,6 +131,20 @@ function App() {
       <div className="actions"><button disabled={!online||busy||!provisioned} onClick={()=>void start("independent","startup")}>Prepare startup</button><button className="secondary" disabled={!online||busy||!provisioned} onClick={()=>void start("independent","all")}>Get all assets</button></div>
       <div className="actions"><button className="secondary" disabled={!online||queueBusy||!!queueError||!provisioned} onClick={()=>void queueAction("queue_add",{mode:"independent",selection:"startup"})}>Queue independent startup</button><button className="secondary" disabled={!online||queueBusy||!!queueError||!provisioned} onClick={()=>void queueAction("queue_add",{mode:"independent",selection:"all"})}>Queue all independent assets</button></div>
     </section></div>;
+  const rateValue=Number(rateInput);
+  const rateValid=/^[0-9]+$/.test(rateInput)&&Number.isSafeInteger(rateValue)&&rateValue>=256&&rateValue<=(rate?.operator_limit_kib??1048576);
+  const ratePanel=<section className="card" aria-label="Download rate settings">
+    <span className="eyebrow">DOWNLOAD PREFERENCES</span><h2>Download bandwidth</h2>
+    <p>Limit verified-content download payload for the next authorized transfer. This preference lasts until you close the app. It does not limit total network traffic or the offline demo.</p>
+    {rateError&&<p role="alert">{rateError}</p>}
+    {rate&&<><dl><dt>Operator ceiling</dt><dd>{rate.operator_limit_kib===null?"Not configured":rate.operator_limit_kib+" KiB/s"}</dd><dt>Effective next-transfer limit</dt><dd role="status" aria-label={rate.effective_kib===null?"Download rate unrestricted":"Download rate "+rate.effective_kib+" KiB/s"}>{rate.effective_kib===null?"Unrestricted":rate.effective_kib+" KiB/s"}</dd></dl>
+      <label htmlFor="download-rate">Download limit (KiB/s)</label>
+      <div className="actions rate-controls"><input id="download-rate" aria-label="Download limit (KiB/s)" type="number" min={256} max={rate.operator_limit_kib??1048576} step={1} value={rateInput} onChange={e=>setRateInput(e.target.value)} disabled={!online||busy||rateBusy}/>
+      <button disabled={!online||busy||rateBusy||!rateValid} onClick={()=>void saveRate(rateValue)}>Apply download limit</button>
+      <button className="secondary" disabled={!online||busy||rateBusy} onClick={()=>void saveRate(null)}>Use operator default</button></div>
+      <p className="muted">Allowed range: 256–{rate.operator_limit_kib??1048576} KiB/s. Stop an active transfer before making changes.</p>
+    </>}
+  </section>;
   return <div className="shell">
     <aside><div className="brand"><span className="mark">F</span><div>FLUXBYTE<small>DESKTOP / ALPHA</small></div></div>
       <nav aria-label="Main navigation">{pages.map(p=><button key={p} aria-current={page===p?"page":undefined} onClick={()=>setPage(p)}>{p}</button>)}</nav>
@@ -125,7 +156,7 @@ function App() {
       {page==="Library" && <>{catalogPanel}{library}</>}
       {page==="Downloads" && <>{download}{queuePanel}<p className="muted">Stop preserves completed verified chunks. Resume revalidates authorization and reuses those chunks. Rate is verified new payload per second; ETA is approximate. Demo cache lasts for this app session.</p>{library}</>}
       {page==="Security" && <section className="card"><span className="eyebrow">FAIL-CLOSED BY DESIGN</span><h2>Gaming accounts stay out of scope</h2><p>External content requires a verified publisher manifest and signed independent-content approval registry. The Rust engine checks permissions before accessing sources.</p><dl><dt>Commercial launchers and protected titles</dt><dd>Unsupported</dd><dt>Account login or credential collection</dt><dd>Not implemented</dd><dt>Process injection, DRM or anti-cheat interaction</dt><dd>Not implemented</dd><dt>Public peer networking</dt><dd>Disabled in desktop</dd><dt>Active download authorization</dt><dd>Local signed registry rechecked during transfer</dd><dt>Cross-process cache ownership</dt><dd>Exclusive external session lease</dd><dt>Security certification</dt><dd>Not certified</dd></dl></section>}
-      {page==="Settings" && <section className="card"><h2>Application settings</h2><dl><dt>Package profile</dt><dd>{provisioned?"Configured; verified on use":"Not configured"}</dd><dt>Offline demo cache</dt><dd>Temporary, isolated per session</dd><dt>External cache</dt><dd>Operator provisioned and policy checked</dd><dt>Automatic updates</dt><dd>Disabled until signed updater is ready</dd><dt>Telemetry</dt><dd>No telemetry implemented</dd></dl><p>No administrator privileges, launcher credentials, driver installation or game launching is required by this desktop app.</p></section>}
+      {page==="Settings" && <>{ratePanel}<section className="card"><h2>Application settings</h2><dl><dt>Package profile</dt><dd>{provisioned?"Configured; verified on use":"Not configured"}</dd><dt>Offline demo cache</dt><dd>Temporary, isolated per session</dd><dt>External cache</dt><dd>Operator provisioned and policy checked</dd><dt>Automatic updates</dt><dd>Disabled until signed updater is ready</dd><dt>Telemetry</dt><dd>No telemetry implemented</dd></dl><p>No administrator privileges, launcher credentials, driver installation or game launching is required by this desktop app.</p></section></>}
       <footer>FluxByte 0.1.0 · Experimental independent-content prototype · No platform approval claimed</footer>
     </main>
   </div>;
