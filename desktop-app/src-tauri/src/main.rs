@@ -18,6 +18,7 @@ type JobResult = Result<(), Box<dyn std::error::Error>>;
 #[derive(Clone, Serialize)]
 struct Snapshot {
     phase: &'static str,
+    queue_id: Option<u32>,
     mode: String,
     selection: String,
     verified_bytes: u64,
@@ -32,7 +33,7 @@ struct Snapshot {
 
 impl Default for Snapshot {
     fn default() -> Self {
-        Self { phase:"idle",mode:String::new(),selection:String::new(),verified_bytes:0,
+        Self { phase:"idle",queue_id:None,mode:String::new(),selection:String::new(),verified_bytes:0,
             total_bytes:0,startup_bytes:0,stored_bytes:0,cache_hit_bytes:0,verified_rate:0,eta_seconds:None,
             message:"Choose the offline demo or a provisioned independent package.".into() }
     }
@@ -230,7 +231,7 @@ fn start_transfer(state:&AppState,mut mode:String,mut selection:String,queue_id:
     let profile=state.profile.clone();
     let queue=Arc::clone(&state.queue);
     shared.cancel.store(false,Ordering::Release);
-    *status=Snapshot{phase:"running",mode:mode.clone(),selection,..Snapshot::default()};
+    *status=Snapshot{phase:"running",queue_id,mode:mode.clone(),selection,..Snapshot::default()};
     drop(status);
     let worker=Arc::clone(&shared);
     if std::thread::Builder::new().name("fluxbyte-desktop-delivery".into()).spawn(move|| {
