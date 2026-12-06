@@ -25,6 +25,10 @@ This is not a launcher, game installer, or a production security boundary. It do
 
 Commercial launcher integrations are disabled. External CLI transfers and mounts require an expiring, exact local approval record via `FLUXBYTE_APPROVAL`; the desktop launcher requires the same record. Use a dedicated private `fluxbyte-cache` directory. Do not use with protected games or live gaming accounts. See [platform safety and approval schema](docs/platform-safety.md) before using any external content. A local approval is not a platform authorization. A separately trusted signed registry (24-hour validity) and persistent rollback ledger are also required; see the same guide for provisioning. The GUI inherits the trusted registry configuration.
 
+## FluxByte Desktop (Windows-first alpha)
+
+The modern [Tauri desktop application](desktop-app/README.md) provides a graphical library, verified download progress, cooperative stop/resume-by-cache and security status without shell commands or arbitrary game execution. Offline demo is the default. External independent content requires a trusted developer-provisioned profile and the signed approval policy. Native build and audit gates are required; signed installers and user-facing catalog onboarding are not ready.
+
 ## Try the prototype
 
 Install stable Rust, then:
