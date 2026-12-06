@@ -42,18 +42,26 @@ pub(super) fn fetch(url:Url)->Result<Vec<u8>,PolicyError> {
     let client=client_builder().build().map_err(|_|PolicyError::Registry)?;
     fetch_with_client(&client,url)
 }
+pub(super) fn fetch_bounded(url:Url,max:u64)->Result<Vec<u8>,PolicyError>{
+    if max==0||max>MAX_ENVELOPE{return Err(PolicyError::Registry);}
+    let client=client_builder().build().map_err(|_|PolicyError::Registry)?;
+    fetch_with_limit(&client,url,max)
+}
 fn fetch_with_client(client:&Client,url:Url)->Result<Vec<u8>,PolicyError> {
+    fetch_with_limit(client,url,MAX_ENVELOPE)
+}
+fn fetch_with_limit(client:&Client,url:Url,max:u64)->Result<Vec<u8>,PolicyError>{
     let response=client.get(url).header(reqwest::header::ACCEPT_ENCODING,"identity")
         .header(reqwest::header::CACHE_CONTROL,"no-cache, no-store")
         .send().map_err(|_|PolicyError::Registry)?;
     if response.status()!=reqwest::StatusCode::OK
         || response.headers().get_all(reqwest::header::CONTENT_ENCODING).iter().any(|v|v.as_bytes()!=b"identity")
-        || response.content_length().is_some_and(|n|n>MAX_ENVELOPE) {
+        || response.content_length().is_some_and(|n|n>max) {
         return Err(PolicyError::Registry);
     }
     let mut bytes=Vec::new();
-    response.take(MAX_ENVELOPE+1).read_to_end(&mut bytes).map_err(|_|PolicyError::Registry)?;
-    if bytes.len() as u64>MAX_ENVELOPE {return Err(PolicyError::Registry);}
+    response.take(max+1).read_to_end(&mut bytes).map_err(|_|PolicyError::Registry)?;
+    if bytes.len() as u64>max {return Err(PolicyError::Registry);}
     Ok(bytes)
 }
 pub(super) fn now_unix()->Result<u64,PolicyError> {
