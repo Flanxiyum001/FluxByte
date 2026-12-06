@@ -182,6 +182,50 @@ mod tests{
         assert!(request(&mut vec![b'a';MAX_REQUEST+1].as_slice()).is_err());
     }
     #[test]
+    fn directory_body_revalidates_registry_and_refuses_revocation_rollback(){
+        use ed25519_dalek::{Signer,SigningKey};
+        use serde_json::json;
+        let tmp=tempfile::tempdir().unwrap();
+        let state=tmp.path();
+        let key=SigningKey::from_bytes(&[24;32]);
+        let now=registry::now_unix().unwrap();
+        let fetch="a".repeat(64);let serve="b".repeat(64);
+        let d=directory::Directory{schema:1,sequence:1,issued_unix:now,expires_unix:now+120,
+            distribution:"independent".into(),package:"indie".into(),manifest_blake3:"c".repeat(64),
+            recipient:"46.33.32.1".parse().unwrap(),peers:vec![directory::Entry{
+                approval_digest:fetch.clone(),server:"45.33.32.1:7443".parse().unwrap(),
+                server_cert_blake3:"d".repeat(64),token_blake3:"e".repeat(64)}]};
+        let cfg=DirectoryServiceConfig{
+            bind:"127.0.0.1:7443".parse().unwrap(),server_cert:state.join("unused-cert"),
+            server_key:state.join("unused-key"),recipient_trust:state.join("unused-trust"),
+            recipient_cert_blake3:"f".repeat(64),authority_key:state.join("unused-authority"),
+            directory_file:state.join("directory.json"),registry_file:state.join("registry.json"),
+            registry_signature:state.join("registry.sig"),state:state.to_owned(),
+            scope_blake3:directory::scope(&d),fetch_approval_digest:fetch.clone(),
+            serve_approval_digest:serve.clone(),max_connections:3};
+        let raw=serde_json::to_vec(&d).unwrap();
+        let mut signed=directory::DOMAIN.to_vec();signed.extend_from_slice(&raw);
+        let hex=key.sign(&signed).to_bytes().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let envelope=serde_json::to_vec(&json!({"directory":String::from_utf8(raw).unwrap(),"signature":hex})).unwrap();
+        fs::write(&cfg.directory_file,&envelope).unwrap();
+        let publish_registry=|sequence:u64,allowed:bool|{
+            let grants=if allowed{vec![fetch.clone(),serve.clone()]}else{vec![fetch.clone()]};
+            let bytes=serde_json::to_vec(&json!({"schema":1,"sequence":sequence,"issued_unix":now,
+                "expires_unix":now+240,"approval_digests":grants})).unwrap();
+            let mut signed=b"fluxbyte-approval-registry-v1\0".to_vec();signed.extend_from_slice(&bytes);
+            fs::write(&cfg.registry_file,&bytes).unwrap();
+            fs::write(&cfg.registry_signature,key.sign(&signed).to_bytes()).unwrap();
+        };
+        publish_registry(1,true);
+        assert_eq!(load_body(&cfg,state,&key.verifying_key()).unwrap(),envelope);
+        publish_registry(2,false);
+        assert!(load_body(&cfg,state,&key.verifying_key()).is_err());
+        publish_registry(1,true);
+        assert!(load_body(&cfg,state,&key.verifying_key()).is_err());
+        publish_registry(3,true);
+        assert!(load_body(&cfg,state,&key.verifying_key()).is_ok());
+    }
+    #[test]
     fn actual_tls_requires_recipient_certificate_and_exact_leaf_pin(){
         let server=rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let recipient=rcgen::generate_simple_self_signed(vec!["recipient".into()]).unwrap();
