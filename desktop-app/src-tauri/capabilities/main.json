@@ -1,0 +1,10 @@
+{
+  "identifier": "main",
+  "description": "Local dashboard only; no shell, filesystem, network or external URL plugin access.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}
