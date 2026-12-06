@@ -1,11 +1,6 @@
 name: Automatic FluxByte alpha releases
 on:
   pull_request:
-    paths:
-      - '.github/workflows/alpha-release.yml'
-      - 'scripts/release_policy.py'
-      - 'scripts/test_release_policy.py'
-      - '.github/release.yml'
   workflow_run:
     workflows: ["Rust prototype CI"]
     types: [completed]
@@ -111,7 +106,7 @@ jobs:
             echo
             echo 'This automated prerelease contains source archives only. No signed installer or automatic desktop updater is provided. Not approved for protected games, commercial launcher integrations, or real player accounts.'
             echo
-            echo "Validated commit: `$HEAD_SHA`"
+            printf 'Validated commit: `%s`\n' "$HEAD_SHA"
             echo "CI evidence: https://github.com/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT"
             echo
           } > "$RUNNER_TEMP/release-notes.md"
