@@ -63,6 +63,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let approval = Approval::load()?;
     approval.authorize(&m, &bytes, &publisher_key, operation, Path::new(&a[7]), a[12].parse()?)?;
     approval.peer(&a[8])?;
+    let _lease = approval.cache_session(Path::new(&a[7]), a[12].parse()?)?;
     let cache = Cache::open(Path::new(&a[7]))?;
     if a[0] == "serve" && a[1] == "--authorized-content" && (a.len() == 14 || (a.len() == 16 && matches!(a[14].as_str(), "--discover" | "--overlay"))) {
         let addr: std::net::SocketAddr = a[8].parse()?;
@@ -126,7 +127,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let mut pool = SourcePool::new(sources, workers)?;
-        let result = pool.deliver(&m, &cache, selection, a[12].parse()?)?;
+        let live = approval.live_guard(&m);
+        let result = pool.deliver_observed(&m, &cache, selection, a[12].parse()?, &|| live.stopped(), |_| {});
+        live.check_now()?;
+        let result = result?;
         for (i, bytes) in result.source_bytes.iter().enumerate() { println!("Source {}: {} stored bytes", i+1, bytes); }
         let report = result.delivery;
         println!("Verified {} bytes; reused {} cached bytes; stored {} new bytes.",

@@ -1,0 +1,119 @@
+name: Automatic FluxByte alpha releases
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/alpha-release.yml'
+      - 'scripts/release_policy.py'
+      - 'scripts/test_release_policy.py'
+      - '.github/release.yml'
+  workflow_run:
+    workflows: ["Rust prototype CI"]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  validate:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.gate.outputs.tag }}
+      sha: ${{ steps.gate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - name: Test release eligibility policy
+        run: python3 -m unittest discover -s scripts -p test_release_policy.py
+      - name: Verify exact tested main commit and required jobs
+        if: github.event_name == 'workflow_run'
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$RUN_ATTEMPT" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]]
+          current="$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$current" != "$HEAD_SHA" ]]; then
+            echo "A newer main commit exists; skipping stale release."
+            exit 0
+          fi
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > "$RUNNER_TEMP/release-run.json"
+          jq -e --argjson id "$RUN_ID" --argjson attempt "$RUN_ATTEMPT" '.id == $id and .run_attempt == $attempt' "$RUNNER_TEMP/release-run.json" >/dev/null
+          gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" | jq -s '[.[].jobs[]]' > "$RUNNER_TEMP/release-jobs.json"
+          tag="$(python3 scripts/release_policy.py --run "$RUNNER_TEMP/release-run.json" --jobs "$RUNNER_TEMP/release-jobs.json" --repository "$GH_REPO" --current-sha "$current")"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ ]]
+          printf 'tag=%s\nsha=%s\n' "$tag" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: validate
+    if: github.event_name == 'workflow_run' && needs.validate.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: fluxbyte-alpha-release-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      # Deliberately no checkout, artifact download, cache restore or execution
+      # of repository code in this write-token job.
+      - name: Publish source-only experimental prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          HEAD_SHA: ${{ needs.validate.outputs.sha }}
+          EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" == "$EVENT_SHA" && "$RUN_ID" =~ ^[0-9]+$ && "$RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+          current="$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$current" != "$HEAD_SHA" ]]; then
+            echo "A newer main commit exists; skipping stale release."
+            exit 0
+          fi
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" | jq -e --arg sha "$HEAD_SHA" --arg repo "$GH_REPO" --argjson attempt "$RUN_ATTEMPT" '.head_sha == $sha and .head_repository.full_name == $repo and .path == ".github/workflows/ci.yml" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success" and .run_attempt == $attempt' >/dev/null
+          # Create the tag at the exact tested SHA; a rerun may reuse it only
+          # if it still points to that commit. Never move or delete a tag.
+          if ! gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$HEAD_SHA" >/dev/null; then
+            echo "Tag creation did not succeed; checking existing reference."
+          fi
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" | jq -e --arg sha "$HEAD_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
+          if gh release view "$TAG" --repo "$GH_REPO" --json isDraft,isPrerelease > "$RUNNER_TEMP/existing-release.json" 2>/dev/null; then
+            jq -e '.isDraft == false and .isPrerelease == true' "$RUNNER_TEMP/existing-release.json" >/dev/null
+            echo "This alpha release already exists; no changes made."
+            exit 0
+          fi
+          {
+            echo '## Experimental source preview'
+            echo
+            echo 'This automated prerelease contains source archives only. No signed installer or automatic desktop updater is provided. Not approved for protected games, commercial launcher integrations, or real player accounts.'
+            echo
+            echo "Validated commit: `$HEAD_SHA`"
+            echo "CI evidence: https://github.com/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT"
+            echo
+          } > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$TAG" --repo "$GH_REPO" --verify-tag --prerelease --latest=false --title "FluxByte $TAG | Experimental alpha" --notes-file "$RUNNER_TEMP/release-notes.md" --generate-notes
+          gh release view "$TAG" --repo "$GH_REPO" --json url,isDraft,isPrerelease

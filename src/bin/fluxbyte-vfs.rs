@@ -63,6 +63,7 @@ mod linux {
         let prepare=a.get(10).map(String::as_str)==Some("--prepare-startup");
         let origin_start=if prepare {11} else {10};
         for origin in &a[origin_start..] { approval.origin(origin)?; }
+        let _lease=approval.cache_session(Path::new(&a[6]), a[9].parse()?)?;
         let cache=Cache::open(Path::new(&a[6]))?;
         let sources:Vec<Source>=a[origin_start..].iter().map(|s|HttpsSource::new(s).map(|x|Box::new(x) as Source)).collect::<Result<_,_>>()?;
         let mut vfs=Vfs::open(&manifest,cache,sources,&a[7],a[9].parse()?,DEFAULT_WORKERS)?;

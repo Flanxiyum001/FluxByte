@@ -2,6 +2,8 @@
 //! An approval is a local operator review record, NOT a platform license,
 //! an entitlement token, or proof of publisher permission.
 mod registry;
+mod live;
+pub use live::{CacheSession, LiveApproval};
 use crate::{valid_hash, VerifiedManifest};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::Deserialize;
@@ -22,6 +24,10 @@ pub enum PolicyError {
     Registry,
     #[error("external content denied: authorization or package rollback detected")]
     Rollback,
+    #[error("external cache is already in use; close the other session")]
+    CacheBusy,
+    #[error("external cache payload quota exceeded")]
+    CacheQuota,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -39,6 +45,7 @@ pub struct Approval {
     expires_unix: u64,
     operation: String,
     max_bytes: u64,
+    max_cache_bytes: u64,
     cache_dir: String,
     origins: Vec<String>,
     peer_endpoints: Vec<String>,
@@ -115,6 +122,23 @@ impl Approval {
         Ok(())
     }
 
+    /// Acquire an exclusive approved cache lease and conservatively reserve
+    /// the full missing-byte budget against the signed payload-size ceiling.
+    pub fn cache_session(&self, cache: &Path, budget: u64) -> Result<CacheSession, PolicyError> {
+        if budget > self.max_bytes || canonical_dir(cache)? != canonical_dir(Path::new(&self.cache_dir))? {
+            return Err(PolicyError::Endpoint);
+        }
+        let lease = CacheSession::acquire(cache)?;
+        let reserve = if self.operation == "peer-serve" { 0 } else { budget };
+        lease.check_quota(cache, reserve, self.max_cache_bytes)?;
+        Ok(lease)
+    }
+
+    /// Recheck the exact grant during an already authorized operation.
+    pub fn live_guard<'a>(&'a self, manifest: &'a VerifiedManifest) -> LiveApproval<'a> {
+        LiveApproval::new(self, manifest)
+    }
+
     fn check(&self, manifest: &VerifiedManifest, bytes: &[u8], key: &VerifyingKey,
         operation: &str, budget: u64, now: u64) -> Result<(), PolicyError> {
         if self.schema != 1 || self.distribution != "independent"
@@ -172,7 +196,7 @@ mod tests {
         let mut p = Approval { approval_digest:String::new(), schema:1, distribution:"independent".into(), package:"indie-test".into(),
             manifest_blake3:blake3::hash(&bytes).to_hex().to_string(),
             publisher_key_blake3:blake3::hash(&vk.to_bytes()).to_hex().to_string(),
-            expires_unix:200,operation:"fetch".into(),max_bytes:4,cache_dir:"".into(),
+            expires_unix:200,operation:"fetch".into(),max_bytes:4,max_cache_bytes:8,cache_dir:"".into(),
             origins:vec!["https://example.invalid/chunks".into()],peer_endpoints:vec![],
             redistribution_authorized:false,index_hash:None,mount_target:None };
         assert!(p.check(&m,&bytes,&vk,"fetch",4,100).is_ok());

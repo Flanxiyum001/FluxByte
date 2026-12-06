@@ -178,6 +178,76 @@ jobs:
       - name: Compile native Windows desktop executable
         working-directory: desktop-app
         run: npm run tauri -- build --no-bundle
+      - name: Windows desktop GUI smoke test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'desktop-app/src-tauri/target/release/fluxbyte-desktop.exe').Path
+          Add-Type -AssemblyName UIAutomationClient
+          Add-Type -AssemblyName UIAutomationTypes
+          # No independent profile, credentials or network sources in GUI CI.
+          Remove-Item Env:FLUXBYTE_DESKTOP_PROFILE -ErrorAction SilentlyContinue
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--force-renderer-accessibility'
+          $p = Start-Process -FilePath $exe -PassThru
+          try {
+            $button = $null
+            $window = $null
+            $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
+              [System.Windows.Automation.AutomationElement]::NameProperty, 'Try the offline demo')
+            for ($i=0; $i -lt 90; $i++) {
+              $p.Refresh()
+              if ($p.HasExited) { throw "Desktop exited: $($p.ExitCode)" }
+              if ($p.MainWindowHandle -ne 0) {
+                $window = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+                $button = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
+                if ($null -ne $button -and $button.Current.IsEnabled) { break }
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            if ($null -eq $button -or -not $button.Current.IsEnabled) { throw 'Native WebView offline demo button not available' }
+            $invoke = $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+            $invoke.Invoke()
+            $doneCondition = [System.Windows.Automation.PropertyCondition]::new(
+              [System.Windows.Automation.AutomationElement]::NameProperty, 'Selected content verified')
+            $percentCondition = [System.Windows.Automation.PropertyCondition]::new(
+              [System.Windows.Automation.AutomationElement]::NameProperty, '100% verified')
+            $done = $false
+            for ($i=0; $i -lt 60; $i++) {
+              $p.Refresh()
+              if ($p.HasExited) { throw 'Desktop exited during demo' }
+              $window = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+              $message = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $doneCondition)
+              $percent = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $percentCondition)
+              if ($null -ne $message -and $null -eq $percent) {
+                $barCondition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Verified download progress')
+                $bar = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $barCondition)
+                if ($null -ne $bar) {
+                  $range = $null
+                  if ($bar.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$range)) {
+                    if ($range.Current.Value -eq 100 -and $range.Current.Maximum -eq 100) { $percent = $bar }
+                  }
+                }
+              }
+              if ($null -ne $message -and $null -ne $percent) { $done = $true; break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $done) {
+              # Dump the real accessibility tree to distinguish IPC failures,
+              # navigation failures and provider name/role mismatches.
+              $nodes = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+              for ($n=0; $n -lt [Math]::Min($nodes.Count,200); $n++) {
+                try { Write-Host ("UIA {0}: {1} | {2} | enabled={3}" -f $n,$nodes.Item($n).Current.ControlType.ProgrammaticName,$nodes.Item($n).Current.Name,$nodes.Item($n).Current.IsEnabled) } catch { Write-Host 'UIA element unavailable' }
+              }
+              throw 'Offline GUI demo did not report verified completion'
+            }
+            Write-Host 'Native GUI startup, offline demo invocation and verified completion passed.'
+          } finally {
+            if (-not $p.HasExited) {
+              $null = $p.CloseMainWindow()
+              if (-not $p.WaitForExit(5000)) { $p.Kill(); $p.WaitForExit() }
+            }
+            $p.Dispose()
+          }
       - name: Audit desktop Rust dependency graph
         run: |
           cargo +stable install cargo-audit --version 0.23.0 --locked

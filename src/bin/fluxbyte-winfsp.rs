@@ -63,6 +63,7 @@ mod windows {
         let prepare=a.get(11).map(String::as_str)==Some("--prepare-startup");
         let origin_start=if prepare {12} else {11};
         for origin in &a[origin_start..] { approval.origin(origin)?; }
+        let _lease=approval.cache_session(Path::new(&a[6]), a[10].parse()?)?;
         let cache=Cache::open(Path::new(&a[6]))?;
         let sources:Vec<Source>=a[origin_start..].iter().map(|s|HttpsSource::new(s).map(|x|Box::new(x) as Source)).collect::<Result<_,_>>()?;
         let mut vfs=Vfs::open(&manifest,cache,sources,&a[7],a[10].parse()?,DEFAULT_WORKERS)?;
