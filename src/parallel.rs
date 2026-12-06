@@ -58,6 +58,16 @@ impl SourcePool {
     pub fn deliver(&mut self, manifest: &VerifiedManifest, cache: &Cache, selection: Selection,
         max_missing_bytes: u64) -> Result<ParallelReport, DeliveryError>
     {
+        self.deliver_observed(manifest, cache, selection, max_missing_bytes, &|| false, |_| {})
+    }
+
+    /// Same verification and budget as deliver, with cooperative cancellation
+    /// and cumulative verified-byte reporting at completed batch boundaries.
+    pub fn deliver_observed(&mut self, manifest: &VerifiedManifest, cache: &Cache, selection: Selection,
+        max_missing_bytes: u64, stop: &(dyn Fn() -> bool + Sync),
+        mut progress: impl FnMut(&Report)) -> Result<ParallelReport, DeliveryError>
+    {
+        if stop() { return Err(DeliveryError::Cancelled); }
         if selection == Selection::Startup && manifest.startup_bytes() == 0 {
             return Err(DeliveryError::EmptyStartup);
         }
@@ -68,10 +78,13 @@ impl SourcePool {
             if !startup && selection == Selection::Startup { break; }
             let group: Vec<_> = plan.iter().filter(|c| c.startup == startup).map(|c| (**c).clone()).collect();
             for batch in group.chunks(self.width) {
-                let outcome = self.batch(cache, batch, max_missing_bytes.saturating_sub(report.delivery.stored_bytes), offset, &|| false);
+                if stop() { return Err(DeliveryError::Cancelled); }
+                let outcome = self.batch(cache, batch, max_missing_bytes.saturating_sub(report.delivery.stored_bytes), offset, stop);
                 offset = offset.wrapping_add(batch.len());
                 report.add(outcome.report);
+                progress(&report.delivery);
                 if let Some(error) = outcome.error { return Err(error); }
+                if stop() { return Err(DeliveryError::Cancelled); }
             }
         }
         Ok(report)
