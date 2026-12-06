@@ -25,7 +25,7 @@ fn decode_envelope(bytes:&[u8])->Result<(Vec<u8>,Signature),PolicyError> {
     let sig=Signature::from_bytes(&hex::<64>(&e.signature)?);
     Ok((e.registry.into_bytes(),sig))
 }
-fn endpoint(value:&str)->Result<Url,PolicyError> {
+pub(super) fn endpoint(value:&str)->Result<Url,PolicyError> {
     let url=Url::parse(value).map_err(|_|PolicyError::Registry)?;
     if url.scheme()!="https" || url.host_str().is_none() || url.host_str().is_some_and(platform_host)
         || url.cannot_be_a_base() || !url.username().is_empty() || url.password().is_some()
@@ -38,25 +38,33 @@ fn client_builder()->reqwest::blocking::ClientBuilder {
     Client::builder().use_rustls_tls().https_only(true).redirect(Policy::none()).no_proxy()
         .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5))
 }
-fn fetch(url:Url)->Result<Vec<u8>,PolicyError> {
+pub(super) fn fetch(url:Url)->Result<Vec<u8>,PolicyError> {
     let client=client_builder().build().map_err(|_|PolicyError::Registry)?;
     fetch_with_client(&client,url)
 }
+pub(super) fn fetch_bounded(url:Url,max:u64)->Result<Vec<u8>,PolicyError>{
+    if max==0||max>MAX_ENVELOPE{return Err(PolicyError::Registry);}
+    let client=client_builder().build().map_err(|_|PolicyError::Registry)?;
+    fetch_with_limit(&client,url,max)
+}
 fn fetch_with_client(client:&Client,url:Url)->Result<Vec<u8>,PolicyError> {
+    fetch_with_limit(client,url,MAX_ENVELOPE)
+}
+fn fetch_with_limit(client:&Client,url:Url,max:u64)->Result<Vec<u8>,PolicyError>{
     let response=client.get(url).header(reqwest::header::ACCEPT_ENCODING,"identity")
         .header(reqwest::header::CACHE_CONTROL,"no-cache, no-store")
         .send().map_err(|_|PolicyError::Registry)?;
     if response.status()!=reqwest::StatusCode::OK
         || response.headers().get_all(reqwest::header::CONTENT_ENCODING).iter().any(|v|v.as_bytes()!=b"identity")
-        || response.content_length().is_some_and(|n|n>MAX_ENVELOPE) {
+        || response.content_length().is_some_and(|n|n>max) {
         return Err(PolicyError::Registry);
     }
     let mut bytes=Vec::new();
-    response.take(MAX_ENVELOPE+1).read_to_end(&mut bytes).map_err(|_|PolicyError::Registry)?;
-    if bytes.len() as u64>MAX_ENVELOPE {return Err(PolicyError::Registry);}
+    response.take(max+1).read_to_end(&mut bytes).map_err(|_|PolicyError::Registry)?;
+    if bytes.len() as u64>max {return Err(PolicyError::Registry);}
     Ok(bytes)
 }
-fn now_unix()->Result<u64,PolicyError> {
+pub(super) fn now_unix()->Result<u64,PolicyError> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|PolicyError::Registry)?.as_secs())
 }
 
@@ -89,7 +97,7 @@ struct Ledger {
     packages: BTreeMap<String, Version>,
 }
 
-fn hex<const N: usize>(s: &str) -> Result<[u8;N], PolicyError> {
+pub(super) fn hex<const N: usize>(s: &str) -> Result<[u8;N], PolicyError> {
     if s.len()!=2*N || !s.is_ascii() { return Err(denied()); }
     let mut out=[0;N];
     for (i,b) in out.iter_mut().enumerate() {
@@ -97,7 +105,7 @@ fn hex<const N: usize>(s: &str) -> Result<[u8;N], PolicyError> {
     }
     Ok(out)
 }
-fn read(path: &Path, max: u64) -> Result<Vec<u8>,PolicyError> {
+pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>,PolicyError> {
     if !path.is_absolute() || !fs::symlink_metadata(path)?.is_file()
         || protected_component(path) || protected_component(&path.canonicalize()?) {
         return Err(denied());
@@ -107,7 +115,7 @@ fn read(path: &Path, max: u64) -> Result<Vec<u8>,PolicyError> {
     if bytes.len() as u64>max { return Err(denied()); }
     Ok(bytes)
 }
-fn env_path(name: &str) -> Result<PathBuf,PolicyError> {
+pub(super) fn env_path(name: &str) -> Result<PathBuf,PolicyError> {
     std::env::var_os(name).map(PathBuf::from).ok_or(PolicyError::Registry)
 }
 fn verify_registry(bytes:&[u8], sig:&Signature, key:&VerifyingKey, now:u64) -> Result<Registry,PolicyError> {

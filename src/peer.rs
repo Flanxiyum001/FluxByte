@@ -2,7 +2,7 @@
 //! TLS authenticates the server; a random, out-of-band shared secret authorizes
 //! one recipient. The publisher manifest is independently verified on both ends.
 use crate::delivery::{Cache, ChunkSource, DeliveryError};
-use crate::policy::DirectWanPermit;
+use crate::policy::{DirectWanPermit,DiscoveredPeer};
 use crate::bandwidth::{PayloadRate,PacedReader};
 use crate::{valid_hash, verify_chunk, Chunk, VerifiedManifest, MAX_CHUNK};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -109,6 +109,7 @@ pub struct PeerSource {
     config: Arc<ClientConfig>,
     token: ShareToken,
     expected_leaf:Option<String>,
+    directory:Option<Arc<DiscoveredPeer>>,
 }
 impl PeerSource {
     /// Only explicit IPv4 private/loopback addresses. The dedicated trust
@@ -136,14 +137,21 @@ impl PeerSource {
         source.expected_leaf=Some(permit.server_cert_blake3.clone());
         Ok(source)
     }
+    pub fn new_discovered(peer:Arc<DiscoveredPeer>,name:&str,root:CertificateDer<'static>,token:ShareToken)->Result<Self,DeliveryError>{
+        if peer.stopped(){return Err(DeliveryError::Cancelled);}
+        let mut source=Self::new_direct(peer.permit(),name,root,token)?;
+        source.directory=Some(peer);
+        Ok(source)
+    }
     fn paired(addr: SocketAddr, name: &str, root: CertificateDer<'static>, token: ShareToken) -> Result<Self, DeliveryError> {
         let name = ServerName::try_from(name.to_owned()).map_err(|_| DeliveryError::Peer)?;
-        Ok(Self { addr, name, config: client_config(root)?, token,expected_leaf:None })
+        Ok(Self { addr, name, config: client_config(root)?, token,expected_leaf:None,directory:None })
     }
 }
 impl PeerSource {
     fn fetch_inner(&self,chunk:&Chunk,rate:Option<&PayloadRate>,stop:&dyn Fn()->bool)->Result<Vec<u8>,DeliveryError>{
-        if stop(){return Err(DeliveryError::Cancelled);}
+        let cancelled=||stop()||self.directory.as_ref().is_some_and(|peer|peer.stopped());
+        if cancelled(){return Err(DeliveryError::Cancelled);}
         if !valid_hash(&chunk.hash) || chunk.size == 0 || chunk.size as usize > MAX_CHUNK {
             return Err(DeliveryError::Peer);
         }
@@ -160,6 +168,7 @@ impl PeerSource {
             let leaf=stream.conn.peer_certificates().and_then(|chain|chain.first()).ok_or(DeliveryError::Peer)?;
             if blake3::hash(leaf.as_ref()).to_hex().as_str()!=expected{return Err(DeliveryError::Peer);}
         }
+        if cancelled(){return Err(DeliveryError::Cancelled);}
         stream.write_all(MAGIC)?;
         stream.write_all(self.token.0.as_ref())?;
         stream.write_all(chunk.hash.as_bytes())?;
@@ -168,8 +177,9 @@ impl PeerSource {
         stream.read_exact(&mut length)?;
         if u32::from_be_bytes(length) != chunk.size { return Err(DeliveryError::Peer); }
         let mut data = vec![0; chunk.size as usize];
-        if let Some(rate)=rate{PacedReader::new(&mut stream,rate,stop).read_exact(&mut data)?;}
+        if let Some(rate)=rate{PacedReader::new(&mut stream,rate,&cancelled).read_exact(&mut data)?;}
         else{stream.read_exact(&mut data)?;}
+        if cancelled(){return Err(DeliveryError::Cancelled);}
         verify_chunk(chunk, &data)?;
         Ok(data)
     }
