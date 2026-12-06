@@ -3,6 +3,7 @@
 pub mod delivery;
 pub mod policy;
 pub mod peer;
+pub mod relay;
 pub mod discovery;
 pub mod instant;
 mod predict;
