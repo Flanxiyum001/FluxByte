@@ -127,8 +127,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if roots.len()!=1{return Err("exactly one paired certificate required".into());}
             let secret=token_bytes(&a[11])?;
             if directory_mode {
-                let found=approval.discover_peer(&m,&bytes,&publisher_key,Path::new(&a[7]),a[12].parse()?,roots[0].as_ref(),&secret)?;
-                let source=PeerSource::new_direct(found.permit(),&a[9],roots.remove(0),ShareToken::new(*secret)?)?;
+                let found=std::sync::Arc::new(approval.discover_peer(&m,&bytes,&publisher_key,Path::new(&a[7]),a[12].parse()?,roots[0].as_ref(),&secret)?);
+                let source=PeerSource::new_discovered(found.clone(),&a[9],roots.remove(0),ShareToken::new(*secret)?)?;
                 discovered=Some(found);
                 println!("Signed directory matched the provisioned peer pairing.");
                 source
