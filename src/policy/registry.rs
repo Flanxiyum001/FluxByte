@@ -34,10 +34,15 @@ fn endpoint(value:&str)->Result<Url,PolicyError> {
     }
     Ok(url)
 }
-fn fetch(url:Url)->Result<Vec<u8>,PolicyError> {
-    let client=Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
+fn client_builder()->reqwest::blocking::ClientBuilder {
+    Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
         .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5))
-        .build().map_err(|_|PolicyError::Registry)?;
+}
+fn fetch(url:Url)->Result<Vec<u8>,PolicyError> {
+    let client=client_builder().build().map_err(|_|PolicyError::Registry)?;
+    fetch_with_client(&client,url)
+}
+fn fetch_with_client(client:&Client,url:Url)->Result<Vec<u8>,PolicyError> {
     let response=client.get(url).header(reqwest::header::ACCEPT_ENCODING,"identity")
         .header(reqwest::header::CACHE_CONTROL,"no-cache, no-store")
         .send().map_err(|_|PolicyError::Registry)?;
@@ -234,6 +239,60 @@ pub(super) fn authorize(approval_digest:&str, package:&str, version:u64, manifes
 mod tests {
     use super::*;
     use ed25519_dalek::Signer;
+    // Real TLS on loopback; test-only root, never configured by production.
+    fn tls_response(response:Vec<u8>)->Result<Vec<u8>,PolicyError> {
+        use std::{net::TcpListener,sync::Arc};
+        use rustls::{ServerConfig,ServerConnection,StreamOwned,pki_types::PrivatePkcs8KeyDer};
+        let generated=rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let root=generated.cert.der().clone();
+        let private=PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into();
+        let config=ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+            .with_single_cert(vec![root.clone()],private).unwrap();
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let port=listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let worker=std::thread::spawn(move|| {
+            let deadline=std::time::Instant::now()+Duration::from_secs(8);
+            let tcp=loop {
+                match listener.accept() {
+                    Ok((tcp,_))=>break tcp,
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && std::time::Instant::now()<deadline=>
+                        std::thread::sleep(Duration::from_millis(10)),
+                    Err(e)=>panic!("TLS fixture accept: {e}"),
+                }
+            };
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut stream=StreamOwned::new(ServerConnection::new(Arc::new(config)).unwrap(),tcp);
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len()<8192 {
+                let mut byte=[0];
+                if stream.read_exact(&mut byte).is_err(){return;}
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET /registry HTTP/1.1\r\n"));
+            let _=stream.write_all(&response);
+            stream.conn.send_close_notify();
+            let _=stream.flush();
+        });
+        let client=client_builder().add_root_certificate(reqwest::Certificate::from_der(root.as_ref()).unwrap())
+            .resolve("localhost",std::net::SocketAddr::from(([127,0,0,1],port))).build().unwrap();
+        let result=fetch_with_client(&client,endpoint(&format!("https://localhost:{port}/registry")).unwrap());
+        worker.join().unwrap();
+        result
+    }
+    #[test]
+    fn real_https_transport_rejects_redirect_encoding_and_oversize() {
+        assert_eq!(tls_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec()).unwrap(),b"{}");
+        for response in [
+            b"HTTP/1.1 302 Found\r\nLocation: https://localhost:1/registry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",MAX_ENVELOPE+1).into_bytes(),
+        ] {
+            assert!(tls_response(response).is_err());
+        }
+    }
     #[test]
     fn remote_endpoint_policy() {
         for bad in ["http://example.invalid/registry","https://user@example.invalid/registry",
