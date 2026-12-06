@@ -1,0 +1,91 @@
+import React, { useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { invoke } from "@tauri-apps/api/core";
+import "./style.css";
+
+type Snapshot = {
+  phase: string; mode: string; selection: string; verified_bytes: number;
+  total_bytes: number; startup_bytes: number; stored_bytes: number;
+  cache_hit_bytes: number; message: string;
+};
+const initial: Snapshot = {phase:"idle", mode:"", selection:"", verified_bytes:0,
+  total_bytes:0, startup_bytes:0, stored_bytes:0, cache_hit_bytes:0,
+  message:"Choose an independent package to get started."};
+const pages = ["Overview", "Library", "Downloads", "Security", "Settings"] as const;
+type Page = typeof pages[number];
+const fmt = (n:number) => n >= 1024**3 ? (n/1024**3).toFixed(2)+" GiB" :
+  n >= 1024**2 ? (n/1024**2).toFixed(2)+" MiB" : n >= 1024 ? (n/1024).toFixed(1)+" KiB" : n+" B";
+
+function App() {
+  const [page,setPage]=useState<Page>("Overview");
+  const [snapshot,setSnapshot]=useState(initial);
+  const [provisioned,setProvisioned]=useState(false);
+  const [online,setOnline]=useState(false);
+  const [error,setError]=useState("");
+  const [starting,setStarting]=useState(false);
+  const busy=starting || snapshot.phase==="running" || snapshot.phase==="stopping";
+  useEffect(()=>{
+    let active=true;
+    let timer:ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const [s,p]=await Promise.all([invoke<Snapshot>("status"),invoke<boolean>("provisioned")]);
+        if(active){setSnapshot(s);setProvisioned(p);setOnline(true);}
+      } catch {
+        if(active){setOnline(false);setError("Native FluxByte engine unavailable. No transfers can start.");}
+      } finally {
+        if(active) timer=setTimeout(poll,350);
+      }
+    }
+    void poll();
+    return()=>{active=false;clearTimeout(timer);};
+  },[]);
+  async function start(mode:"demo"|"independent", selection:"startup"|"all") {
+    setError("");setStarting(true);setPage("Downloads");
+    try {await invoke("start",{mode,selection});setSnapshot(await invoke<Snapshot>("status"));}
+    catch(e){setError(String(e));}
+    finally{setStarting(false);}
+  }
+  async function stop() {
+    try{await invoke("cancel");setSnapshot(await invoke<Snapshot>("status"));}
+    catch(e){setError(String(e));}
+  }
+  const percent=snapshot.total_bytes ? Math.min(100,100*snapshot.verified_bytes/snapshot.total_bytes) : 0;
+  const ready=snapshot.startup_bytes>0 && snapshot.verified_bytes>=snapshot.startup_bytes &&
+    ["running","stopping","complete"].includes(snapshot.phase);
+  const download=<section className="card transfer" aria-label="Transfer status">
+    <div className="section-top"><div><span className="eyebrow">TRANSFER</span>
+      <h2>{snapshot.mode==="demo"?"Offline asset demo":snapshot.mode==="independent"?"Independent package":"No active transfer"}</h2>
+    </div><span className={"status "+snapshot.phase}>{snapshot.phase}</span></div>
+    <progress max={100} value={percent} aria-label="Verified download progress"/>
+    <div className="metricline"><strong>{percent.toFixed(0)}% verified</strong><span>{fmt(snapshot.verified_bytes)} / {fmt(snapshot.total_bytes)}</span></div>
+    <p role="status">{snapshot.message}</p>
+    {ready && <p className="good">Startup assets verified · external game launching is disabled</p>}
+    <div className="stats"><div><span>New verified bytes</span><strong>{fmt(snapshot.stored_bytes)}</strong></div><div><span>Reused cache bytes</span><strong>{fmt(snapshot.cache_hit_bytes)}</strong></div></div>
+    {busy && <button className="secondary" disabled={!online || snapshot.phase==="stopping"} onClick={()=>void stop()}>Stop transfer</button>}
+  </section>;
+  const library=<div className="library">
+    <section className="card"><div className="art"><span>01 / LOCAL DEMO</span><b>FLUX<span>BYTE</span></b><small>GENERATED ASSETS · 4 MiB</small></div>
+      <h2>Offline streaming demo</h2><p>Explore startup-first delivery with locally generated data. No network or gaming account required.</p>
+      <div className="actions"><button disabled={!online||busy} onClick={()=>void start("demo","startup")}>Prepare startup</button><button className="secondary" disabled={!online||busy} onClick={()=>void start("demo","all")}>Get all assets</button></div></section>
+    <section className="card"><span className="eyebrow">PUBLISHER CONTENT</span><h2>Independent package</h2>
+      <p>{provisioned?"A local profile is configured. Its signature, authorization and sources will be checked before any transfer.":"No independent package has been provisioned by a trusted operator."}</p>
+      <div className="actions"><button disabled={!online||busy||!provisioned} onClick={()=>void start("independent","startup")}>Prepare startup</button><button className="secondary" disabled={!online||busy||!provisioned} onClick={()=>void start("independent","all")}>Get all assets</button></div>
+    </section></div>;
+  return <div className="shell">
+    <aside><div className="brand"><span className="mark">F</span><div>FLUXBYTE<small>DESKTOP / ALPHA</small></div></div>
+      <nav aria-label="Main navigation">{pages.map(p=><button key={p} aria-current={page===p?"page":undefined} onClick={()=>setPage(p)}>{p}</button>)}</nav>
+      <div className="sidefoot"><span className={online?"dot":"dot offline"}/>{online?"Native engine connected":"Engine unavailable"}<small>Independent content only</small></div>
+    </aside>
+    <main><header><div><span className="eyebrow">PROGRESSIVE DELIVERY</span><h1>{page}</h1></div><span className="pill">Experimental build</span></header>
+      {error && <p className="error" role="alert">{error} <button className="textbutton" onClick={()=>setError("")}>Dismiss</button></p>}
+      {page==="Overview" && <><section className="hero"><span className="eyebrow">START BEFORE THE DOWNLOAD ENDS</span><h2>Less waiting.<br/>More possibilities.</h2><p>Verified startup assets first. Explore progressive delivery without connecting a gaming account.</p><button disabled={!online||busy} onClick={()=>void start("demo","startup")}>Try the offline demo</button></section>{download}</>}
+      {page==="Library" && library}
+      {page==="Downloads" && <>{download}<p className="muted">Stop preserves completed verified chunks. Start the same selection again to reuse them. Demo cache lasts for this app session.</p>{library}</>}
+      {page==="Security" && <section className="card"><span className="eyebrow">FAIL-CLOSED BY DESIGN</span><h2>Gaming accounts stay out of scope</h2><p>External content requires a verified publisher manifest and signed independent-content approval registry. The Rust engine checks permissions before accessing sources.</p><dl><dt>Commercial launchers and protected titles</dt><dd>Unsupported</dd><dt>Account login or credential collection</dt><dd>Not implemented</dd><dt>Process injection, DRM or anti-cheat interaction</dt><dd>Not implemented</dd><dt>Public peer networking</dt><dd>Disabled in desktop</dd><dt>Live authorization revocation</dt><dd>Not yet supported</dd><dt>Security certification</dt><dd>Not certified</dd></dl></section>}
+      {page==="Settings" && <section className="card"><h2>Application settings</h2><dl><dt>Package profile</dt><dd>{provisioned?"Configured; verified on use":"Not configured"}</dd><dt>Offline demo cache</dt><dd>Temporary, isolated per session</dd><dt>External cache</dt><dd>Operator provisioned and policy checked</dd><dt>Automatic updates</dt><dd>Disabled until signed updater is ready</dd><dt>Telemetry</dt><dd>No telemetry implemented</dd></dl><p>No administrator privileges, launcher credentials, driver installation or game launching is required by this desktop app.</p></section>}
+      <footer>FluxByte 0.1.0 · Experimental independent-content prototype · No platform approval claimed</footer>
+    </main>
+  </div>;
+}
+createRoot(document.getElementById("root")!).render(<App/>);

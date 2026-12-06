@@ -1,0 +1,13 @@
+{
+  "identifier": "main",
+  "description": "Only four narrow native delivery commands; no generic system permissions or remote access.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-status",
+    "allow-provisioned",
+    "allow-start",
+    "allow-cancel"
+  ]
+}
