@@ -76,8 +76,8 @@ pub fn publish_directory(manifest_path:&Path,manifest_sig:&Signature,publisher:&
     let authority=registry::read(authority_path,64)?;
     let authority=VerifyingKey::from_bytes(&registry::hex::<32>(std::str::from_utf8(&authority).map_err(|_|deny())?)?).map_err(|_|deny())?;
     // A raw seed file, not a command-line secret; never print or persist it.
-    let seed=Zeroizing::new(registry::read(seed_path,32)?);
     private(seed_path)?;
+    let seed=Zeroizing::new(registry::read(seed_path,32)?);
     let seed=<&[u8;32]>::try_from(seed.as_slice()).map_err(|_|deny())?;
     if seed.iter().all(|b|*b==0){return Err(deny());}
     let signing=SigningKey::from_bytes(seed);
@@ -153,6 +153,65 @@ mod tests{
         assert!(directory::verify(raw,&sig,&key.verifying_key(),249).is_ok());
         assert!(directory::verify(raw,&sig,&key.verifying_key(),250).is_err());
         assert!(envelope(&d,&SigningKey::from_bytes(&[42;32]),100).is_err());
+    }
+    #[test]
+    fn actual_offline_publication_denies_revoked_grants_and_older_registry(){
+        fn put(path:&Path,bytes:&[u8]){
+            fs::write(path,bytes).unwrap();
+            #[cfg(unix)]{
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path,fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        let tmp=tempfile::tempdir().unwrap();
+        let state=tmp.path().join("fluxbyte-directory-publisher-state");
+        fs::create_dir(&state).unwrap();
+        #[cfg(unix)]{
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&state,fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let publisher=SigningKey::from_bytes(&[23;32]);
+        let authority=SigningKey::from_bytes(&[24;32]);
+        let manifest=serde_json::to_vec(&json!({"schema":1,"package":"indie","version":1,
+            "chunks":[{"hash":"a".repeat(64),"size":4,"startup":true}]})).unwrap();
+        let mut message=b"fluxbyte-manifest-v1\0".to_vec();message.extend_from_slice(&manifest);
+        let manifest_sig=publisher.sign(&message);
+        let m=tmp.path().join("manifest.json");put(&m,&manifest);
+        let now=registry::now_unix().unwrap();
+        let grant=|operation:&str|serde_json::to_vec(&json!({"schema":1,"distribution":"independent","package":"indie",
+            "manifest_blake3":blake3::hash(&manifest).to_hex().to_string(),
+            "publisher_key_blake3":blake3::hash(&publisher.verifying_key().to_bytes()).to_hex().to_string(),
+            "expires_unix":now+600,"operation":operation,"max_bytes":4,"max_cache_bytes":8,"cache_dir":"unused",
+            "origins":[],"peer_endpoints":["45.33.32.1:7443","46.33.32.1"],"redistribution_authorized":true,
+            "direct_wan":{"server":"45.33.32.1:7443","recipient":"46.33.32.1",
+                "server_cert_blake3":"c".repeat(64),"token_blake3":"d".repeat(64)},
+            "index_hash":null,"mount_target":null})).unwrap();
+        let fetch=grant("peer-fetch");let serve=grant("peer-serve");
+        let f=tmp.path().join("fetch.json");let s=tmp.path().join("serve.json");
+        put(&f,&fetch);put(&s,&serve);
+        let seed=tmp.path().join("authority.seed");put(&seed,&[24;32]);
+        let public=tmp.path().join("authority.pub");put(&public,hex_bytes(&authority.verifying_key().to_bytes()).as_bytes());
+        let reg=tmp.path().join("registry.json");let sig=tmp.path().join("registry.sig");
+        let write_registry=|sequence:u64,allowed:bool|{
+            let grants=if allowed{vec![blake3::hash(&fetch).to_hex().to_string(),blake3::hash(&serve).to_hex().to_string()]}else{vec![blake3::hash(&fetch).to_hex().to_string()]};
+            let raw=serde_json::to_vec(&json!({"schema":1,"sequence":sequence,"issued_unix":now,
+                "expires_unix":now+240,"approval_digests":grants})).unwrap();
+            let mut message=b"fluxbyte-approval-registry-v1\0".to_vec();message.extend_from_slice(&raw);
+            put(&reg,&raw);put(&sig,&authority.sign(&message).to_bytes());
+        };
+        let publish=|sequence|publish_directory(&m,&manifest_sig,&publisher.verifying_key(),"indie",1,
+            &f,&s,&reg,&sig,&seed,&public,&state,sequence);
+        write_registry(1,true);
+        let output=publish(7).unwrap();let before=fs::read(&output).unwrap();
+        let e:serde_json::Value=serde_json::from_slice(&before).unwrap();
+        let raw=e["directory"].as_str().unwrap().as_bytes();
+        let signature=Signature::from_bytes(&registry::hex::<64>(e["signature"].as_str().unwrap()).unwrap());
+        let d=directory::verify(raw,&signature,&authority.verifying_key(),registry::now_unix().unwrap()).unwrap();
+        assert_eq!(d.peers.len(),1);assert_eq!(d.sequence,7);assert!(d.expires_unix<=now+240);
+        assert!(publish(6).is_err());
+        write_registry(2,false);assert!(publish(8).is_err());
+        write_registry(1,true);assert!(publish(9).is_err());
+        assert_eq!(fs::read(output).unwrap(),before);
     }
     #[test]
     fn mismatched_or_protected_grants_cannot_be_published(){
