@@ -2,6 +2,8 @@
 //! An approval is a local operator review record, NOT a platform license,
 //! an entitlement token, or proof of publisher permission.
 mod registry;
+mod directory;
+pub use directory::DiscoveredPeer;
 mod live;
 pub use live::{CacheSession, LiveApproval, SessionCheck};
 use crate::{valid_hash, VerifiedManifest};
@@ -212,6 +214,13 @@ impl Approval {
         }
         Ok(DirectWanPermit{server,recipient:g.recipient,server_cert_blake3:g.server_cert_blake3.clone(),
             token_blake3:g.token_blake3.clone(),serving})
+    }
+    /// Resolve a signed, short-lived availability hint for an existing
+    /// authorized direct-WAN fetch pairing. This cannot widen an approval.
+    #[allow(clippy::too_many_arguments)]
+    pub fn discover_peer(&self,manifest:&VerifiedManifest,bytes:&[u8],publisher:&VerifyingKey,
+        cache:&Path,budget:u64,cert:&[u8],token:&[u8;32])->Result<DiscoveredPeer,PolicyError>{
+        directory::discover(self,manifest,bytes,publisher,cache,budget,cert,token)
     }
     pub fn mount(&self, index: &str, target: &str, windows: bool) -> Result<(), PolicyError> {
         if self.index_hash.as_deref() != Some(index) || !valid_hash(index) {
