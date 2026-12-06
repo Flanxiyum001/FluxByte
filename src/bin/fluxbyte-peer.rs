@@ -88,11 +88,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let secret=token_bytes(&a[11])?;
         let permit=if direct {
             if certs.len()!=1{return Err("direct WAN requires exactly one paired server certificate".into());}
-            Some(approval.direct_wan(addr,recipient,certs[0].as_ref(),&secret,true)?)
+            Some(approval.direct_wan(&m,&bytes,&publisher_key,Path::new(&a[7]),a[12].parse()?,addr,recipient,certs[0].as_ref(),&secret,true)?)
         }else{None};
         let mut server = PeerServer::new(&m, cache, certs, key, ShareToken::new(*secret)?, a[12].parse()?)?;
         let max_connections: u32 = a[13].parse()?;
-        if !(1..=if direct{256}else{100_000}).contains(&max_connections) { return Err("invalid connection allowance".into()); }
+        let connection_limit=if direct{256}else{100_000};
+        if !(1..=connection_limit).contains(&max_connections) { return Err("invalid connection allowance".into()); }
         let listener = TcpListener::bind(addr)?;
         let advertisement = if a.get(14).map(String::as_str) == Some("--discover") {
             let std::net::IpAddr::V4(ip) = addr.ip() else { return Err("IPv4 required".into()); };
@@ -123,7 +124,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Result<Vec<_>,_>>()?;
             if roots.len()!=1{return Err("exactly one paired certificate required".into());}
             let secret=token_bytes(&a[11])?;
-            let permit=approval.direct_wan(a[8].parse()?,None,roots[0].as_ref(),&secret,false)?;
+            let permit=approval.direct_wan(&m,&bytes,&publisher_key,Path::new(&a[7]),a[12].parse()?,a[8].parse()?,None,roots[0].as_ref(),&secret,false)?;
             PeerSource::new_direct(&permit,&a[9],roots.remove(0),ShareToken::new(*secret)?)?
         }else{peer_source(&a[8..12],overlay)?};
         let mut sources:Vec<Source>=vec![Box::new(primary)];
