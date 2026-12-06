@@ -4,6 +4,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use fluxbyte::delivery::{Cache, HttpsSource, Selection};
 use fluxbyte::parallel::{Source, SourcePool, DEFAULT_WORKERS};
 use fluxbyte::{VerifiedManifest, MAX_MANIFEST};
+use fluxbyte::policy::Approval;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -33,11 +34,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let signature = Signature::from_bytes(&decode::<64>(&args[2])?);
     let key = VerifyingKey::from_bytes(&decode::<32>(&args[3])?)?;
     let manifest = VerifiedManifest::verify(&bytes, &signature, &key, &args[4], args[5].parse()?)?;
-    let cache = Cache::open(Path::new(&args[6]))?;
     let budget = args[7].parse()?;
     let (workers, origins) = if args.get(8).map(String::as_str) == Some("--workers") {
         (args.get(9).ok_or("missing worker count")?.parse()?, &args[10..])
     } else { (DEFAULT_WORKERS, &args[8..]) };
+    let approval = Approval::load()?;
+    approval.authorize(&manifest, &bytes, &key, "fetch", Path::new(&args[6]), budget)?;
+    for origin in origins { approval.origin(origin)?; }
+    let cache = Cache::open(Path::new(&args[6]))?;
     let sources: Vec<Source> = origins.iter().map(|s| HttpsSource::new(s).map(|o| Box::new(o) as Source)).collect::<Result<_, _>>()?;
     let mut pool = SourcePool::new(sources, workers)?;
     let result = pool.deliver(&manifest, &cache, selection, budget)?;

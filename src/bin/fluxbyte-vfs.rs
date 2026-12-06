@@ -4,6 +4,7 @@
 mod linux {
     use ed25519_dalek::{Signature,SigningKey,Signer,VerifyingKey};
     use fluxbyte::{Chunk,Manifest,VerifiedManifest,MAX_MANIFEST};
+    use fluxbyte::policy::Approval;
     use fluxbyte::delivery::{Cache,ChunkSource,DeliveryError,HttpsSource};
     use fluxbyte::parallel::{Source,DEFAULT_WORKERS};
     use fluxbyte::vfs::{FileEntry,FileIndex,Vfs};
@@ -53,11 +54,16 @@ mod linux {
         if a.len()<10||a.len()>27||a[0]!="mount"{return Err(USAGE.into());}
         let mut bytes=Vec::new();
         File::open(&a[1])?.take(MAX_MANIFEST as u64+1).read_to_end(&mut bytes)?;
+        let publisher_key=VerifyingKey::from_bytes(&decode::<32>(&a[3])?)?;
         let manifest=VerifiedManifest::verify(&bytes,&Signature::from_bytes(&decode::<64>(&a[2])?),
-            &VerifyingKey::from_bytes(&decode::<32>(&a[3])?)?,&a[4],a[5].parse()?)?;
-        let cache=Cache::open(Path::new(&a[6]))?;
+            &publisher_key,&a[4],a[5].parse()?)?;
+        let approval=Approval::load()?;
+        approval.authorize(&manifest,&bytes,&publisher_key,"mount-linux",Path::new(&a[6]),a[9].parse()?)?;
+        approval.mount(&a[7],&a[8],false)?;
         let prepare=a.get(10).map(String::as_str)==Some("--prepare-startup");
         let origin_start=if prepare {11} else {10};
+        for origin in &a[origin_start..] { approval.origin(origin)?; }
+        let cache=Cache::open(Path::new(&a[6]))?;
         let sources:Vec<Source>=a[origin_start..].iter().map(|s|HttpsSource::new(s).map(|x|Box::new(x) as Source)).collect::<Result<_,_>>()?;
         let mut vfs=Vfs::open(&manifest,cache,sources,&a[7],a[9].parse()?,DEFAULT_WORKERS)?;
         if prepare {

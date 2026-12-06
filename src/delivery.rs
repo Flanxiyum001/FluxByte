@@ -70,11 +70,25 @@ pub struct HttpsSource {
     client: Client,
 }
 
+// Defense in depth for well-known platform infrastructure. This is not
+// an exhaustive domain inventory or proof of authorization for other hosts.
+fn platform_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["steampowered.com", "steamcontent.com", "steamstatic.com", "steamcommunity.com",
+     "valvesoftware.com", "epicgames.com", "epicgames.dev", "unrealengine.com",
+     "ea.com", "origin.com", "ubisoft.com", "ubi.com", "ubisoftconnect.com",
+     "battle.net", "blizzard.com", "riotgames.com", "riotcdn.net", "playvalorant.com",
+     "gog.com", "gog-statics.com", "rockstargames.com", "xbox.com", "xboxlive.com",
+     "playstation.com", "easy.ac", "battleye.com"].iter().any(|d|
+        host == *d || host.strip_suffix(*d).is_some_and(|prefix| prefix.ends_with('.')))
+}
+
 impl HttpsSource {
     pub fn new(origin: &str) -> Result<Self, DeliveryError> {
         let base = Url::parse(origin).map_err(|_| DeliveryError::Origin)?;
         if base.scheme() != "https"
             || base.host_str().is_none()
+            || base.host_str().is_some_and(platform_host)
             || base.cannot_be_a_base()
             || !base.username().is_empty()
             || base.password().is_some()
@@ -363,6 +377,10 @@ mod tests {
         for origin in ["http://example.com", "file:///tmp", "https://u:p@example.com", "https://example.com/?x=1", "https://example.com/#x"] {
             assert!(HttpsSource::new(origin).is_err());
         }
+        for origin in ["https://cdn.steamcontent.com/chunks/", "https://epicgames.com./", "https://download.riotcdn.net/", "https://battle.net/"] {
+            assert!(HttpsSource::new(origin).is_err());
+        }
+        assert!(!platform_host("notsteamcontent.com"));
         let source = HttpsSource::new("https://example.com/chunks/").unwrap();
         let c = chunk(b"boot", true);
         assert_eq!(source.chunk_url(&c).unwrap().as_str(), format!("https://example.com/chunks/{}", c.hash));

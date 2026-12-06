@@ -1,4 +1,5 @@
 """Experimental desktop delivery launcher. Runs only a user-selected trusted FluxByte CLI."""
+import os
 import pathlib
 import subprocess
 import queue
@@ -9,6 +10,7 @@ FIELDS = (
     ("signature", "Signature (hex)"), ("key", "Trusted publisher public key (hex)"),
     ("package", "Expected package"), ("version", "Minimum version"),
     ("cache", "Private existing cache directory"), ("budget", "Missing-byte allowance"),
+    ("approval", "Local independent-content approval JSON"),
     ("origins", "Approved HTTPS origins (one per line)"),
 )
 
@@ -50,7 +52,7 @@ class Launcher:
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(1, weight=1)
         ttk.Label(panel, text="FluxByte — verified progressive delivery", font=("TkDefaultFont", 16, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0,10))
-        ttk.Label(panel, text="Authorized packages only. No external game execution or driver installation.").grid(row=1, column=0, columnspan=3, sticky="w")
+        ttk.Label(panel, text="Independent authorized content only. Store games and anti-cheat integrations are disabled.").grid(row=1, column=0, columnspan=3, sticky="w")
         for i, (name, label) in enumerate(FIELDS, 2):
             ttk.Label(panel, text=label).grid(row=i, column=0, sticky="w", pady=3)
             if name == "origins":
@@ -60,12 +62,12 @@ class Launcher:
                 var = tk.StringVar(value="1" if name == "version" else "")
                 self.vars[name] = var
                 ttk.Entry(panel, textvariable=var).grid(row=i, column=1, sticky="ew", padx=5)
-                if name in ("binary", "manifest", "cache"):
+                if name in ("binary", "manifest", "cache", "approval"):
                     ttk.Button(panel, text="Browse", command=lambda n=name: self.browse(n)).grid(row=i, column=2)
         self.authorized = tk.BooleanVar()
-        ttk.Checkbutton(panel, text="I trust the selected executable and publisher, and may retrieve this content.", variable=self.authorized).grid(row=11, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(panel, text="I verified independent distribution rights and the selected executable and publisher.", variable=self.authorized).grid(row=12, column=0, columnspan=3, sticky="w")
         controls = ttk.Frame(panel)
-        controls.grid(row=12, column=0, columnspan=3, sticky="ew", pady=8)
+        controls.grid(row=13, column=0, columnspan=3, sticky="ew", pady=8)
         self.buttons = [ttk.Button(controls, text=label, command=lambda s=sel: self.run(s))
                         for sel, label in (("startup", "Prepare startup"), ("all", "Complete download"))]
         for button in self.buttons: button.pack(side="left", padx=3)
@@ -73,8 +75,8 @@ class Launcher:
         self.status = tk.StringVar(value="Idle")
         ttk.Label(controls, textvariable=self.status).pack(side="right")
         self.log = tk.Text(panel, height=10, state="disabled", wrap="word")
-        self.log.grid(row=13, column=0, columnspan=3, sticky="nsew")
-        panel.rowconfigure(13, weight=1)
+        self.log.grid(row=14, column=0, columnspan=3, sticky="nsew")
+        panel.rowconfigure(14, weight=1)
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(100, self.poll)
 
@@ -91,7 +93,11 @@ class Launcher:
             values = {k: v.get() for k, v in self.vars.items()}
             values["origins"] = self.origins.get("1.0", "end")
             args = command(values, selection)
-            self.proc = subprocess.Popen(args, shell=False, stdin=subprocess.DEVNULL,
+            approval = pathlib.Path(values['approval'])
+            if not approval.is_absolute() or not approval.is_file() or approval.is_symlink():
+                raise ValueError('Choose an absolute path to a reviewed local approval file')
+            child_env = dict(os.environ, FLUXBYTE_APPROVAL=str(approval))
+            self.proc = subprocess.Popen(args, shell=False, env=child_env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         except (OSError, ValueError) as e:
             messagebox.showerror("Unable to start", str(e))
