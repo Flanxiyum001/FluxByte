@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Experimental verified delivery primitives. No game execution.
 pub mod delivery;
+pub mod bandwidth;
 pub mod policy;
 pub mod peer;
 pub mod relay;
