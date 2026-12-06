@@ -80,7 +80,7 @@ fn platform_host(host: &str) -> bool {
      "battle.net", "blizzard.com", "riotgames.com", "riotcdn.net", "playvalorant.com",
      "gog.com", "gog-statics.com", "rockstargames.com", "xbox.com", "xboxlive.com",
      "playstation.com", "easy.ac", "battleye.com"].iter().any(|d|
-        host == *d || host.strip_suffix(d).is_some_and(|prefix| prefix.ends_with('.')))
+        host == *d || host.strip_suffix(*d).is_some_and(|prefix| prefix.ends_with('.')))
 }
 
 impl HttpsSource {
