@@ -4,7 +4,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use fluxbyte::delivery::{Cache, HttpsSource, Selection};
 use fluxbyte::parallel::{Source, SourcePool, DEFAULT_WORKERS};
 use fluxbyte::{VerifiedManifest, MAX_MANIFEST};
-use fluxbyte::policy::Approval;
+use fluxbyte::policy::{Approval, CacheSession};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -41,10 +41,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let approval = Approval::load()?;
     approval.authorize(&manifest, &bytes, &key, "fetch", Path::new(&args[6]), budget)?;
     for origin in origins { approval.origin(origin)?; }
+    let _lease = CacheSession::acquire(Path::new(&args[6]))?;
+    let live = approval.live_guard(&manifest);
     let cache = Cache::open(Path::new(&args[6]))?;
     let sources: Vec<Source> = origins.iter().map(|s| HttpsSource::new(s).map(|o| Box::new(o) as Source)).collect::<Result<_, _>>()?;
     let mut pool = SourcePool::new(sources, workers)?;
-    let result = pool.deliver(&manifest, &cache, selection, budget)?;
+    let result = pool.deliver_observed(&manifest, &cache, selection, budget, &|| live.stopped(), |_| {});
+    live.check_now()?;
+    let result = result?;
     for (i, bytes) in result.source_bytes.iter().enumerate() { println!("Source {}: {} stored bytes", i+1, bytes); }
     let report = result.delivery;
     println!("Verified {} chunks, {} bytes; cache hits {} bytes; newly stored {} bytes.",
