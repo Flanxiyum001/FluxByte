@@ -198,6 +198,51 @@ mod tests{
         let (raw,sig,key)=signed(&v);assert!(verify(&raw,&sig,&key,150).is_err());
     }
     #[test]
+    fn directory_only_matches_the_exact_registry_bound_pairing(){
+        let cert=b"test leaf";let token=[7;32];
+        let cert_hash=blake3::hash(cert).to_hex().to_string();
+        let token_hash=blake3::hash(&token).to_hex().to_string();
+        let mut p:Approval=serde_json::from_value(json!({
+            "schema":1,"distribution":"independent","package":"indie","manifest_blake3":"a".repeat(64),
+            "publisher_key_blake3":"e".repeat(64),"expires_unix":500,"operation":"peer-fetch","max_bytes":4096,
+            "max_cache_bytes":8192,"cache_dir":"unused","origins":[],"peer_endpoints":["45.33.32.1:7443","46.33.32.1"],
+            "redistribution_authorized":true,"direct_wan":{"server":"45.33.32.1:7443","recipient":"46.33.32.1",
+                "server_cert_blake3":cert_hash,"token_blake3":token_hash},"index_hash":null,"mount_target":null
+        })).unwrap();
+        p.approval_digest="b".repeat(64);
+        let mut value=fixture();
+        value["peers"][0]["server_cert_blake3"]=json!(cert_hash);
+        value["peers"][0]["token_blake3"]=json!(token_hash);
+        let d:Directory=serde_json::from_value(value.clone()).unwrap();
+        assert!(select(&d,&p,cert,&token).is_ok());
+        assert!(select(&d,&p,b"wrong",&token).is_err());
+        assert!(select(&d,&p,cert,&[8;32]).is_err());
+        for (field,wrong) in [("package",json!("other")),("manifest_blake3",json!("f".repeat(64))),("recipient",json!("46.33.32.2")),("peers",json!([]))]{
+            let mut v=value.clone();v[field]=wrong;
+            assert!(select(&serde_json::from_value(v).unwrap(),&p,cert,&token).is_err());
+        }
+        for (field,wrong) in [("approval_digest",json!("f".repeat(64))),("server",json!("45.33.32.2:7443")),("server_cert_blake3",json!("f".repeat(64))),("token_blake3",json!("f".repeat(64)))]{
+            let mut v=value.clone();v["peers"][0][field]=wrong;
+            assert!(select(&serde_json::from_value(v).unwrap(),&p,cert,&token).is_err());
+        }
+        p.distribution="steam".into();
+        assert!(select(&d,&p,cert,&token).is_err());
+        p.distribution="independent".into();p.direct_wan=None;
+        assert!(select(&d,&p,cert,&token).is_err());
+    }
+    #[test]
+    fn envelope_bounds_and_exact_signed_bytes(){
+        let (raw,sig,key)=signed(&fixture());
+        let hex=sig.to_bytes().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let mut e=json!({"directory":String::from_utf8(raw.clone()).unwrap(),"signature":hex});
+        let (decoded,signature)=parse_envelope(&serde_json::to_vec(&e).unwrap()).unwrap();
+        assert_eq!(decoded,raw);
+        assert!(verify(&decoded,&signature,&key,150).is_ok());
+        e["unexpected"]=json!(true);
+        assert!(parse_envelope(&serde_json::to_vec(&e).unwrap()).is_err());
+        assert!(parse_envelope(&vec![0;MAX_BYTES as usize*4+1]).is_err());
+    }
+    #[test]
     fn durable_sequence_rejects_rollback_equivocation_clock_and_authority_change(){
         let dir=tempfile::tempdir().unwrap();let scope="a".repeat(64);let hash="b".repeat(64);let other="c".repeat(64);
         persist_observation(dir.path(),"authority",&scope,8,&hash,150).unwrap();
