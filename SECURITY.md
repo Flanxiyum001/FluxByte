@@ -2,6 +2,10 @@
 
 FluxByte is an experimental prototype, not approved for protected games or production distribution.
 
+## Platform safety enforcement
+
+External CLI content operations now require an expiring, exact independent-content local approval; unapproved origins, peer endpoints, operation modes, budgets, cache directories and mount targets are rejected. Common gaming infrastructure domains and protected path components are blocked as defense in depth. See [platform policy](docs/platform-safety.md) for scope, known limitations and the future publisher-approval gates. This is not a signed platform entitlement or a sandbox, and does not certify any game integration.
+
 ## Non-negotiable boundaries
 
 - Never bypass DRM, ownership checks, anti-cheat, or platform rules.
