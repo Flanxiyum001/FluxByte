@@ -5,10 +5,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fluxbyte::{Chunk, Manifest, VerifiedManifest, MAX_MANIFEST};
 use fluxbyte::delivery::{Cache, ChunkSource, DeliveryError, HttpsSource, Selection};
 use fluxbyte::parallel::{Source, SourcePool, DEFAULT_WORKERS};
-use fluxbyte::policy::Approval;
+use fluxbyte::policy::{Approval, CacheSession, LiveApproval};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, io::Read, path::{Path,PathBuf},
-    sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
+    sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use tauri::State;
 
 type JobResult = Result<(), Box<dyn std::error::Error>>;
@@ -23,13 +23,15 @@ struct Snapshot {
     startup_bytes: u64,
     stored_bytes: u64,
     cache_hit_bytes: u64,
+    verified_rate: u64,
+    eta_seconds: Option<u64>,
     message: String,
 }
 
 impl Default for Snapshot {
     fn default() -> Self {
         Self { phase:"idle",mode:String::new(),selection:String::new(),verified_bytes:0,
-            total_bytes:0,startup_bytes:0,stored_bytes:0,cache_hit_bytes:0,
+            total_bytes:0,startup_bytes:0,stored_bytes:0,cache_hit_bytes:0,verified_rate:0,eta_seconds:None,
             message:"Choose the offline demo or a provisioned independent package.".into() }
     }
 }
@@ -99,7 +101,7 @@ fn demo_fixture()->Result<(VerifiedManifest,Vec<Source>),Box<dyn std::error::Err
     Ok((manifest,vec![Box::new(Demo(data))]))
 }
 
-fn deliver(shared:&Shared,manifest:&VerifiedManifest,cache:&Cache,sources:Vec<Source>,selection:Selection,budget:u64)->JobResult {
+fn deliver(shared:&Shared,manifest:&VerifiedManifest,cache:&Cache,sources:Vec<Source>,selection:Selection,budget:u64,live:Option<&LiveApproval<'_>>)->JobResult {
     {
         let mut s=shared.status.lock().map_err(|_| "State unavailable")?;
         s.total_bytes=match selection {Selection::Startup=>manifest.startup_bytes(),Selection::All=>manifest.total_bytes()};
@@ -107,13 +109,23 @@ fn deliver(shared:&Shared,manifest:&VerifiedManifest,cache:&Cache,sources:Vec<So
         s.message="Verifying content in the Rust engine".into();
     }
     let mut pool=SourcePool::new(sources,DEFAULT_WORKERS)?;
-    pool.deliver_observed(manifest,cache,selection,budget,&||shared.cancel.load(Ordering::Acquire),|report| {
+    let started=Instant::now();
+    let result=pool.deliver_observed(manifest,cache,selection,budget,&|| {
+        shared.cancel.load(Ordering::Acquire) || live.is_some_and(|grant|grant.stopped())
+    },|report| {
         if let Ok(mut s)=shared.status.lock() {
             s.verified_bytes=report.verified_bytes;
             s.stored_bytes=report.stored_bytes;
             s.cache_hit_bytes=report.cache_hit_bytes;
+            let seconds=started.elapsed().as_secs_f64();
+            s.verified_rate=if seconds>=0.5 {(report.stored_bytes as f64/seconds) as u64} else {0};
+            s.eta_seconds=if s.verified_rate>0 && s.verified_bytes<s.total_bytes {
+                Some((s.total_bytes-s.verified_bytes).div_ceil(s.verified_rate))
+            } else {None};
         }
-    })?;
+    });
+    if let Some(grant)=live {grant.check_now()?;}
+    result?;
     Ok(())
 }
 
@@ -129,8 +141,10 @@ fn external(shared:&Shared,path:&Path,selection:Selection)->JobResult {
     for origin in &p.origins { approval.origin(origin)?; }
     let sources=p.origins.iter().map(|s| HttpsSource::new(s).map(|source|Box::new(source) as Source))
         .collect::<Result<Vec<_>,_>>()?;
+    let _lease=CacheSession::acquire(&p.cache)?;
+    let live=approval.live_guard(&manifest);
     let cache=Cache::open(&p.cache)?;
-    deliver(shared,&manifest,&cache,sources,selection,p.max_missing_bytes)
+    deliver(shared,&manifest,&cache,sources,selection,p.max_missing_bytes,Some(&live))
 }
 
 #[tauri::command]
@@ -173,12 +187,13 @@ fn start(state:State<'_,AppState>,mode:String,selection:String)->Result<(),Strin
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->JobResult {
             if mode=="demo" {
                 let (manifest,sources)=demo_fixture()?;
-                deliver(&worker,&manifest,&Cache::open(cache.path())?,sources,selected,manifest.total_bytes())
+                deliver(&worker,&manifest,&Cache::open(cache.path())?,sources,selected,manifest.total_bytes(),None)
             } else {
                 external(&worker,profile.as_deref().ok_or("No profile")?,selected)
             }
         }));
         if let Ok(mut s)=worker.status.lock() {
+            s.verified_rate=0;s.eta_seconds=None;
             match result {
                 Ok(Ok(()))=>{s.phase="complete";s.message="Selected content verified".into();}
                 Ok(Err(e)) if e.downcast_ref::<DeliveryError>().is_some_and(|e|matches!(e,DeliveryError::Cancelled))=>{
@@ -213,12 +228,12 @@ mod tests {
         let cache=Cache::open(dir.path()).unwrap();
         let shared=Shared::default();
         let (m,s)=demo_fixture().unwrap();
-        deliver(&shared,&m,&cache,s,Selection::Startup,m.total_bytes()).unwrap();
+        deliver(&shared,&m,&cache,s,Selection::Startup,m.total_bytes(),None).unwrap();
         let first=shared.status.lock().unwrap().clone();
         assert_eq!(first.verified_bytes,1024*1024);
         assert_eq!(first.stored_bytes,1024*1024);
         let (m,s)=demo_fixture().unwrap();
-        deliver(&shared,&m,&cache,s,Selection::All,m.total_bytes()).unwrap();
+        deliver(&shared,&m,&cache,s,Selection::All,m.total_bytes(),None).unwrap();
         let final_state=shared.status.lock().unwrap().clone();
         assert_eq!(final_state.verified_bytes,4*1024*1024);
         assert_eq!(final_state.cache_hit_bytes,1024*1024);
@@ -231,7 +246,7 @@ mod tests {
         let shared=Shared::default();
         shared.cancel.store(true,Ordering::Release);
         let (m,s)=demo_fixture().unwrap();
-        assert!(deliver(&shared,&m,&cache,s,Selection::All,m.total_bytes()).is_err());
+        assert!(deliver(&shared,&m,&cache,s,Selection::All,m.total_bytes(),None).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(),0);
     }
 }
