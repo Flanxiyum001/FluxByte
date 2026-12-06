@@ -74,7 +74,9 @@ impl<'a> LiveApproval<'a> {
         }
         state.last=Some(now);
         if registry::authorize(&self.approval.approval_digest,&self.manifest.0.package,
-            self.manifest.0.version,&self.approval.manifest_blake3,wall.as_secs()).is_err() {
+            self.manifest.0.version,&self.approval.manifest_blake3,wall.as_secs()).is_err()
+            || !SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|after|
+                after.as_secs()>=wall.as_secs() && after.as_secs()<self.approval.expires_unix) {
             state.revoked=true;
         }
         !state.revoked
