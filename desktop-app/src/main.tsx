@@ -6,10 +6,10 @@ import "./style.css";
 type Snapshot = {
   phase: string; mode: string; selection: string; verified_bytes: number;
   total_bytes: number; startup_bytes: number; stored_bytes: number;
-  cache_hit_bytes: number; message: string;
+  cache_hit_bytes: number; verified_rate: number; eta_seconds: number | null; message: string;
 };
 const initial: Snapshot = {phase:"idle", mode:"", selection:"", verified_bytes:0,
-  total_bytes:0, startup_bytes:0, stored_bytes:0, cache_hit_bytes:0,
+  total_bytes:0, startup_bytes:0, stored_bytes:0, cache_hit_bytes:0, verified_rate:0, eta_seconds:null,
   message:"Choose an independent package to get started."};
 const pages = ["Overview", "Library", "Downloads", "Security", "Settings"] as const;
 type Page = typeof pages[number];
@@ -62,6 +62,8 @@ function App() {
     <p role="status">{snapshot.message}</p>
     {ready && <p className="good">Startup assets verified · external game launching is disabled</p>}
     <div className="stats"><div><span>New verified bytes</span><strong>{fmt(snapshot.stored_bytes)}</strong></div><div><span>Reused cache bytes</span><strong>{fmt(snapshot.cache_hit_bytes)}</strong></div></div>
+    <div className="stats"><div><span>Average verified transfer rate</span><strong>{snapshot.verified_rate>0?fmt(snapshot.verified_rate)+"/s":"—"}</strong></div><div><span>Estimated remaining time</span><strong>{snapshot.eta_seconds===null?"—":snapshot.eta_seconds<60?snapshot.eta_seconds+" s":Math.ceil(snapshot.eta_seconds/60)+" min"}</strong></div></div>
+    {!busy && snapshot.phase==="cancelled" && (snapshot.mode==="demo" || snapshot.mode==="independent") && (snapshot.selection==="startup" || snapshot.selection==="all") && <button disabled={!online} onClick={()=>void start(snapshot.mode as "demo"|"independent",snapshot.selection as "startup"|"all")}>Resume verified transfer</button>}
     {busy && <button className="secondary" disabled={!online || snapshot.phase==="stopping"} onClick={()=>void stop()}>Stop transfer</button>}
   </section>;
   const library=<div className="library">
@@ -81,8 +83,8 @@ function App() {
       {error && <p className="error" role="alert">{error} <button className="textbutton" onClick={()=>setError("")}>Dismiss</button></p>}
       {page==="Overview" && <><section className="hero"><span className="eyebrow">START BEFORE THE DOWNLOAD ENDS</span><h2>Less waiting.<br/>More possibilities.</h2><p>Verified startup assets first. Explore progressive delivery without connecting a gaming account.</p><button disabled={!online||busy} onClick={()=>void start("demo","startup")}>Try the offline demo</button></section>{download}</>}
       {page==="Library" && library}
-      {page==="Downloads" && <>{download}<p className="muted">Stop preserves completed verified chunks. Start the same selection again to reuse them. Demo cache lasts for this app session.</p>{library}</>}
-      {page==="Security" && <section className="card"><span className="eyebrow">FAIL-CLOSED BY DESIGN</span><h2>Gaming accounts stay out of scope</h2><p>External content requires a verified publisher manifest and signed independent-content approval registry. The Rust engine checks permissions before accessing sources.</p><dl><dt>Commercial launchers and protected titles</dt><dd>Unsupported</dd><dt>Account login or credential collection</dt><dd>Not implemented</dd><dt>Process injection, DRM or anti-cheat interaction</dt><dd>Not implemented</dd><dt>Public peer networking</dt><dd>Disabled in desktop</dd><dt>Live authorization revocation</dt><dd>Not yet supported</dd><dt>Security certification</dt><dd>Not certified</dd></dl></section>}
+      {page==="Downloads" && <>{download}<p className="muted">Stop preserves completed verified chunks. Resume revalidates authorization and reuses those chunks. Rate is verified new payload per second; ETA is approximate. Demo cache lasts for this app session.</p>{library}</>}
+      {page==="Security" && <section className="card"><span className="eyebrow">FAIL-CLOSED BY DESIGN</span><h2>Gaming accounts stay out of scope</h2><p>External content requires a verified publisher manifest and signed independent-content approval registry. The Rust engine checks permissions before accessing sources.</p><dl><dt>Commercial launchers and protected titles</dt><dd>Unsupported</dd><dt>Account login or credential collection</dt><dd>Not implemented</dd><dt>Process injection, DRM or anti-cheat interaction</dt><dd>Not implemented</dd><dt>Public peer networking</dt><dd>Disabled in desktop</dd><dt>Active download authorization</dt><dd>Local signed registry rechecked during transfer</dd><dt>Cross-process cache ownership</dt><dd>Exclusive external session lease</dd><dt>Security certification</dt><dd>Not certified</dd></dl></section>}
       {page==="Settings" && <section className="card"><h2>Application settings</h2><dl><dt>Package profile</dt><dd>{provisioned?"Configured; verified on use":"Not configured"}</dd><dt>Offline demo cache</dt><dd>Temporary, isolated per session</dd><dt>External cache</dt><dd>Operator provisioned and policy checked</dd><dt>Automatic updates</dt><dd>Disabled until signed updater is ready</dd><dt>Telemetry</dt><dd>No telemetry implemented</dd></dl><p>No administrator privileges, launcher credentials, driver installation or game launching is required by this desktop app.</p></section>}
       <footer>FluxByte 0.1.0 · Experimental independent-content prototype · No platform approval claimed</footer>
     </main>
