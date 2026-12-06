@@ -4,6 +4,7 @@
 use crate::{verify_chunk, Chunk, VerifiedManifest};
 use crate::delivery::{Cache, ChunkSource, DeliveryError, Report, Selection, MAX_SOURCES, ATTEMPTS_PER_SOURCE};
 use std::sync::Mutex;
+use crate::bandwidth::PayloadRate;
 use std::thread;
 use std::time::{Duration,Instant};
 
@@ -15,6 +16,7 @@ pub struct SourcePool {
     sources: Vec<Mutex<Source>>,
     width: usize,
     adaptive: bool,
+    rate:Option<PayloadRate>,
 }
 
 // Conservative application-layer concurrency control, not a wire-rate cap.
@@ -71,13 +73,15 @@ impl SourcePool {
         if sources.len() > MAX_SOURCES { return Err(DeliveryError::SourceCount); }
         if !(1..=MAX_WORKERS).contains(&workers) { return Err(DeliveryError::WorkerCount); }
         let width = workers.min(sources.len()).max(1);
-        Ok(Self { sources: sources.into_iter().map(Mutex::new).collect(), width,adaptive:false })
+        Ok(Self { sources: sources.into_iter().map(Mutex::new).collect(), width,adaptive:false,rate:None })
     }
 
     pub fn width(&self) -> usize { self.width }
     /// Opt-in adaptation for deliver()/deliver_observed(), keeping the
     /// configured worker count as a hard ceiling. VFS batch sizing unchanged.
     pub fn with_adaptive_window(mut self)->Self{self.adaptive=true;self}
+    pub fn with_payload_rate(mut self,rate:PayloadRate)->Self{self.rate=Some(rate);self}
+    pub fn with_operator_payload_rate(mut self)->Result<Self,DeliveryError>{self.rate=PayloadRate::from_env()?;Ok(self)}
 
     /// Complete the startup group before scheduling any deferred chunk.
     /// A pool must be used by only one delivery/session at a time; each
@@ -136,7 +140,9 @@ impl SourcePool {
             let source = self.sources[index].lock().map_err(|_| DeliveryError::WorkerFailed)?;
             for attempt in 0..ATTEMPTS_PER_SOURCE {
                 if stop() { return Ok(None); }
-                if let Ok(data) = source.fetch(chunk) {
+                let fetched=match self.rate.as_ref(){Some(rate)=>source.fetch_paced(chunk,rate,stop),None=>source.fetch(chunk)};
+                if matches!(&fetched,Err(DeliveryError::RateUnsupported)){return Err(DeliveryError::RateUnsupported);}
+                if let Ok(data) = fetched {
                     if verify_chunk(chunk, &data).is_ok() {
                         drop(source);
                         // Finish a verified in-flight write even after cancel.
