@@ -1,0 +1,48 @@
+# Platform safety and account protection
+
+Status: no Steam, Epic, EA, Ubisoft, Battle.net, Riot, GOG, Xbox, Rockstar or other commercial launcher integration is enabled or certified. FluxByte is an independent-content delivery prototype, not a replacement launcher. Do not use it with protected games, account credentials, or anti-cheat-enabled titles. Do not disable, hide from, or modify anti-cheat, DRM, security controls, game files or official launcher protocols.
+
+## Official policy references (reviewed 2026-12-06)
+
+- Valve: [Steam Subscriber Agreement](https://store.steampowered.com/subscriber_agreement/), [Steam local game transfers](https://help.steampowered.com/en/faqs/view/46BD-6BA8-B012-CE43), [SteamPipe developer content server](https://partner.steamgames.com/doc/sdk/uploading/local_content_server).
+- Epic: [Terms of Service](https://legal.epicgames.com/epicgames/tos), [Store EULA](https://legal.epicgames.com/store/eula), [EOS entitlement verification](https://dev.epicgames.com/docs/epic-games-store/services/ecom/ecom-overview), [third-party software warning](https://www.epicgames.com/help/c-34254770/c-40491939/will-i-be-banned-if-i-use-third-party-software-with-fortnite-a15028164).
+- [EA User Agreement](https://www.ea.com/legal/user-agreement), [Ubisoft Terms of Use](https://www.ubisoft.com/legal/documents/termsofuse/en-INTL), [Blizzard EULA](https://www.blizzard.com/en-us/legal/bfbbb648-bcc6-4b78-a5c7-e2fe20c135df/blizzard-end-user-license-agreement), [Riot Vanguard security requirements](https://support.riotgames.com/en-us/riot/performance/vanguard-security-requirements).
+
+Platform terms and title-specific rules can change. These links inform a conservative design; they do not constitute approval or legal advice. Official local transfers, downloads, updates, ownership checks and game launch remain under the official launcher. Public API availability is not permission to redistribute content. A purchased license is not automatically a redistribution license.
+
+## New local approval gate
+
+External CLI fetch, peer receive, peer serve and external VFS mounts fail closed without a local independent-content approval record. Bundled synthetic examples remain available. Set FLUXBYTE_APPROVAL to an absolute local JSON file selected and reviewed independently by the operator; the desktop GUI exposes the same file selector. Never accept approval files, trusted keys, or endpoints supplied by an untrusted download or peer. This is an operator review record, not cryptographically authenticated platform authorization; it can be edited by its owner and cannot establish rights on its own.
+
+The schema below is illustrative and intentionally unusable until the placeholders are replaced with independently verified information. The record must bind exact manifest bytes (BLAKE3), raw 32-byte publisher verifying key (BLAKE3), package, operation, absolute cache directory, approved source strings, byte budget, and UTC Unix expiry no more than 30 days ahead. The CLI separately validates the publisher signature and every chunk. No approval is shipped for third-party games.
+
+```json
+{
+  "schema": 1,
+  "distribution": "independent",
+  "package": "YOUR_AUTHORIZED_PACKAGE",
+  "manifest_blake3": "REVIEWED_MANIFEST_DIGEST",
+  "publisher_key_blake3": "REVIEWED_PUBLIC_KEY_DIGEST",
+  "expires_unix": 0,
+  "operation": "fetch",
+  "max_bytes": 0,
+  "cache_dir": "ABSOLUTE_PATH_TO_PRIVATE/fluxbyte-cache",
+  "origins": [],
+  "peer_endpoints": [],
+  "redistribution_authorized": false,
+  "index_hash": null,
+  "mount_target": null
+}
+```
+
+Operations: fetch, peer-fetch, peer-serve, mount-linux, mount-windows. Peer operations additionally require explicit redistribution permission and exact peer endpoint strings; serve requires the exact bind address, and overlay serve additionally the intended recipient IP. LAN access remains token-authenticated; do not share tokens. No public discovery or account authentication exists. VFS operations require the exact authenticated index hash and mount destination; Linux external mounts must use a dedicated existing empty fluxbyte-mount directory, Windows external mounts only an approved unused drive letter. Approvals are checked at session startup, not continuously; stop the process to revoke an active session.
+
+Use a dedicated existing private directory named fluxbyte-cache, containing only regular lowercase BLAKE3-named chunk files. Known platform path components and common platform origin domains are rejected as additional guards. These lists are deliberately not claimed to be exhaustive; aliases, custom locations and other providers are possible. On Unix, use mode 0700 for cache and 0600 for approval. On Windows, manually ensure owner-only access before testing; ACL verification and local race hardening remain incomplete. Do not run elevated or use real accounts for development tests.
+
+## Integration review and release gates
+
+A future title-specific integration requires written approval from the game publisher and relevant distributor/anti-cheat provider as applicable, documented official APIs, title/version-specific redistribution and entitlement rules, revocation and rollback protection, data minimization, an isolated test environment, security and legal review, and a publisher-approved test plan. Do not test on live player accounts. Unknown titles, stores, permissions or policy states stay unsupported. No stealth, process scanning, hooking, injection, executable rewriting, launcher automation, account sharing or credential collection.
+
+The low-level Rust SDK remains a general-purpose developer API; the CLI local approval gate is not a sandbox or a license enforcement system for arbitrary code linking the SDK. Independent publisher integration must implement its own entitlement and distribution controls. The current release is not approved for protected or commercial game accounts; no ban-free guarantee is possible. A passing CI run is not platform approval.
+
+Outstanding: independently signed/revocable publisher approval registry, persistent rollback protections, cache ACL verification on Windows, secure signed updater/release artifacts, reviewed Cargo.lock, independent security/legal review, real-world network testing and platform-specific approvals. Until these are complete, distribute only as an experimental independent-content prototype.
