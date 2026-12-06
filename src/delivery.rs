@@ -382,6 +382,13 @@ mod tests {
     }
 
     #[test]
+    fn paced_bounded_reader_still_rejects_corruption_and_oversize(){
+        let c=chunk(b"boot",true);let rate=PayloadRate::new(256).unwrap();
+        assert_eq!(bounded_read(PacedReader::new(b"boot".as_slice(),&rate,&||false),&c).unwrap(),b"boot");
+        assert!(bounded_read(PacedReader::new(b"boox".as_slice(),&rate,&||false),&c).is_err());
+        assert!(bounded_read(PacedReader::new(b"bootextra".as_slice(),&rate,&||false),&c).is_err());
+    }
+    #[test]
     fn bounded_reads_reject_oversize_truncation_and_corruption() {
         let c = chunk(b"boot", true);
         for data in [b"bootextra".as_slice(), b"boo".as_slice(), b"boox".as_slice()] {
