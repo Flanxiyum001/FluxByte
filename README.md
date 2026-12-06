@@ -27,7 +27,7 @@ Commercial launcher integrations are disabled. External CLI transfers and mounts
 
 ## FluxByte Desktop (Windows-first alpha)
 
-The modern [Tauri desktop application](desktop-app/README.md) provides a graphical library, verified download progress, cooperative stop/resume-by-cache and security status without shell commands or arbitrary game execution. Offline demo is the default. External independent content requires a trusted developer-provisioned profile and the signed approval policy. Native build and audit gates are required; signed installers and user-facing catalog onboarding are not ready.
+The modern [Tauri desktop application](desktop-app/README.md) provides a graphical library, verified download progress, measured average verified throughput and approximate ETA, cooperative stop/resume-by-cache and security status without shell commands or arbitrary game execution. Offline demo is the default. External independent content requires a trusted developer-provisioned profile and the signed approval policy. Native build and audit gates are required; signed installers and user-facing catalog onboarding are not ready.
 
 ## Try the prototype
 
@@ -90,3 +90,7 @@ Run `cargo run --features linux-fuse --bin fluxbyte-vfs -- demo MOUNTPOINT` with
 8. Experimental adaptive concurrency, paired mesh-VPN WAN transport, desktop delivery launcher and TLS loopback benchmark (implemented; final validation pending). Native WAN discovery, hard rate limiting, authorized graphical game integration and real network benchmarks remain planned.
 
 See [security policy](SECURITY.md) and [architecture](docs/architecture.md). Proposed project license: Apache-2.0; formal license file and dependency review are pending. Do not assume commercial game redistribution rights.
+
+## Automatic alpha releases
+
+See [release pipeline](docs/releases.md). Validated main pushes produce numbered experimental source-only prereleases once the workflow is active; no unsigned executable or automatic stable promotion.
