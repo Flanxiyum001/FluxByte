@@ -1,6 +1,7 @@
 //! Bounded HTTPS delivery and persistent, verified chunk cache.
 //! The operator must supply trusted metadata, approved origins and a private cache.
 use crate::{valid_hash, verify_chunk, Chunk, Error, VerifiedManifest, MAX_CHUNK};
+use crate::bandwidth::{PayloadRate,PacedReader};
 use reqwest::blocking::Client;
 use reqwest::{redirect::Policy, Url};
 use std::fs::{self, File};
@@ -42,6 +43,10 @@ pub enum DeliveryError {
     EmptyStartup,
     #[error("transfer cancelled")]
     Cancelled,
+    #[error("download rate must be between 256 and 1048576 KiB/s")]
+    RateLimit,
+    #[error("source does not support payload pacing")]
+    RateUnsupported,
 }
 
 fn check_descriptor(chunk: &Chunk) -> Result<(), DeliveryError> {
@@ -63,6 +68,10 @@ fn bounded_read(reader: impl Read, chunk: &Chunk) -> Result<Vec<u8>, DeliveryErr
 /// Each implementation must bound its own I/O and allocation.
 pub trait ChunkSource {
     fn fetch(&self, chunk: &Chunk) -> Result<Vec<u8>, DeliveryError>;
+    /// Sources must explicitly implement pacing; never silently fall back.
+    fn fetch_paced(&self,_chunk:&Chunk,_rate:&PayloadRate,_stop:&dyn Fn()->bool)->Result<Vec<u8>,DeliveryError>{
+        Err(DeliveryError::RateUnsupported)
+    }
 }
 
 /// Origins are configured by the operator, never supplied by peers or manifests.
@@ -121,8 +130,8 @@ impl HttpsSource {
     }
 }
 
-impl ChunkSource for HttpsSource {
-    fn fetch(&self, chunk: &Chunk) -> Result<Vec<u8>, DeliveryError> {
+impl HttpsSource {
+    fn response(&self,chunk:&Chunk)->Result<reqwest::blocking::Response,DeliveryError>{
         let response = self.client.get(self.chunk_url(chunk)?)
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send().map_err(|_| DeliveryError::Http)?;
@@ -133,7 +142,14 @@ impl ChunkSource for HttpsSource {
         {
             return Err(DeliveryError::Response);
         }
-        bounded_read(response, chunk)
+        Ok(response)
+    }
+}
+impl ChunkSource for HttpsSource {
+    fn fetch(&self,chunk:&Chunk)->Result<Vec<u8>,DeliveryError>{bounded_read(self.response(chunk)?,chunk)}
+    fn fetch_paced(&self,chunk:&Chunk,rate:&PayloadRate,stop:&dyn Fn()->bool)->Result<Vec<u8>,DeliveryError>{
+        if stop(){return Err(DeliveryError::Cancelled);}
+        bounded_read(PacedReader::new(self.response(chunk)?,rate,stop),chunk)
     }
 }
 
