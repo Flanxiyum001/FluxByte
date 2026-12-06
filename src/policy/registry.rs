@@ -35,7 +35,7 @@ fn endpoint(value:&str)->Result<Url,PolicyError> {
     Ok(url)
 }
 fn client_builder()->reqwest::blocking::ClientBuilder {
-    Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
+    Client::builder().use_rustls_tls().https_only(true).redirect(Policy::none()).no_proxy()
         .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5))
 }
 fn fetch(url:Url)->Result<Vec<u8>,PolicyError> {
@@ -262,13 +262,14 @@ mod tests {
                     Err(e)=>panic!("TLS fixture accept: {e}"),
                 }
             };
+            tcp.set_nonblocking(false).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut stream=StreamOwned::new(ServerConnection::new(Arc::new(config)).unwrap(),tcp);
             let mut request=Vec::new();
             while !request.ends_with(b"\r\n\r\n") && request.len()<8192 {
                 let mut byte=[0];
-                if stream.read_exact(&mut byte).is_err(){return;}
+                stream.read_exact(&mut byte).expect("TLS fixture request read");
                 request.push(byte[0]);
             }
             assert!(request.starts_with(b"GET /registry HTTP/1.1\r\n"));
