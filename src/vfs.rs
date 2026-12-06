@@ -1,6 +1,7 @@
 //! Portable, immutable virtual file tree backed by independently verified chunks.
 //! No host path resolution, executable loading, symlinks or write operations.
 use crate::{Chunk, VerifiedManifest};
+use std::sync::Arc;
 use crate::delivery::{Cache, DeliveryError};
 use crate::parallel::{Source, SourcePool};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,8 @@ pub enum VfsError {
     Delivery(#[from] DeliveryError),
     #[error("invalid file index: {0}")]
     Index(&'static str),
+    #[error("virtual filesystem authorization withdrawn")]
+    Revoked,
     #[error("node not found")]
     NotFound,
     #[error("not a directory")]
@@ -160,6 +163,7 @@ pub struct Vfs {
     remaining: u64,
     stored: u64,
     source_offset: usize,
+    stop: Arc<dyn Fn()->bool + Send + Sync>,
 }
 
 impl Vfs {
@@ -168,13 +172,19 @@ impl Vfs {
     pub fn open(manifest: &VerifiedManifest, cache: Cache, sources: Vec<Source>,
         index_hash: &str, budget: u64, workers: usize) -> Result<Self, VfsError>
     {
+        Self::open_observed(manifest,cache,sources,index_hash,budget,workers,Arc::new(||false))
+    }
+    pub fn open_observed(manifest:&VerifiedManifest,cache:Cache,sources:Vec<Source>,index_hash:&str,budget:u64,workers:usize,
+        stop:Arc<dyn Fn()->bool+Send+Sync>)->Result<Self,VfsError>{
+        if stop(){return Err(VfsError::Revoked);}
         let index = manifest.plan().into_iter().find(|c| c.hash == index_hash)
             .ok_or(VfsError::Index("index absent from signed manifest"))?;
         if !index.startup || index.size as usize > MAX_INDEX {
             return Err(VfsError::Index("index must be a bounded startup chunk"));
         }
         let pool = SourcePool::new(sources, workers)?;
-        let outcome = pool.batch(&cache, std::slice::from_ref(index), budget, 0, &|| false);
+        let outcome = pool.batch(&cache, std::slice::from_ref(index), budget, 0, stop.as_ref());
+        if stop(){return Err(VfsError::Revoked);}
         if let Some(error) = outcome.error { return Err(error.into()); }
         let bytes = cache.read(index)?.ok_or(VfsError::Index("verified index unavailable"))?;
         let tree = Tree::parse(&bytes, manifest, index_hash)?;
@@ -190,11 +200,13 @@ impl Vfs {
         let startup = manifest.plan().into_iter()
             .filter(|c| c.startup && referenced.contains(c.hash.as_str()))
             .cloned().collect();
-        Ok(Self { tree, startup, cache, pool, remaining: budget - stored, stored, source_offset: 1 })
+        Ok(Self { tree, startup, cache, pool, remaining: budget - stored, stored, source_offset: 1, stop })
     }
-    pub fn info(&self, inode: u64) -> Result<NodeInfo, VfsError> { self.tree.info(inode) }
-    pub fn lookup(&self, parent: u64, name: &str) -> Result<u64, VfsError> { self.tree.lookup(parent, name) }
+    pub fn check_access(&self)->Result<(),VfsError>{if (self.stop)(){Err(VfsError::Revoked)}else{Ok(())}}
+    pub fn info(&self, inode: u64) -> Result<NodeInfo, VfsError> { self.check_access()?; self.tree.info(inode) }
+    pub fn lookup(&self, parent: u64, name: &str) -> Result<u64, VfsError> { self.check_access()?; self.tree.lookup(parent, name) }
     pub fn children(&self, inode: u64) -> Result<Vec<(String, NodeInfo)>, VfsError> {
+        self.check_access()?;
         let Kind::Directory(children) = &self.tree.node(inode)?.kind else { return Err(VfsError::NotDirectory); };
         children.iter().map(|(name, ino)| Ok((name.clone(), self.info(*ino)?))).collect()
     }
@@ -209,6 +221,7 @@ impl Vfs {
     /// Resolve a validated virtual path without opening any host filesystem path.
     /// The empty string denotes the virtual root.
     pub fn resolve(&self, path: &str) -> Result<u64, VfsError> {
+        self.check_access()?;
         if path.is_empty() { return Ok(ROOT); }
         let mut inode = ROOT;
         for part in components(path)? { inode = self.lookup(inode, part)?; }
@@ -225,6 +238,7 @@ impl Vfs {
     }
 
     fn spans(&self, inode: u64, offset: u64, length: usize) -> Result<(u64, Vec<(u64, Chunk)>), VfsError> {
+        self.check_access()?;
         if length > MAX_READ { return Err(VfsError::Range); }
         let Kind::File { size, extents } = &self.tree.node(inode)?.kind else { return Err(VfsError::NotFile); };
         if offset >= *size || length == 0 { return Ok((offset, Vec::new())); }
@@ -241,16 +255,18 @@ impl Vfs {
     }
 
     fn ensure_chunks(&mut self, chunks: &[Chunk], max_new_bytes: u64) -> Result<u64, VfsError> {
+        self.check_access()?;
         let mut allowance = self.remaining.min(max_new_bytes);
         let before = self.stored;
         for batch in chunks.chunks(self.pool.width()) {
-            let outcome = self.pool.batch(&self.cache, batch, allowance, self.source_offset, &|| false);
+            let outcome = self.pool.batch(&self.cache, batch, allowance, self.source_offset, self.stop.as_ref());
             self.source_offset = self.source_offset.wrapping_add(batch.len());
             let stored = outcome.report.delivery.stored_bytes;
             allowance -= stored;
             self.remaining -= stored;
             self.stored += stored;
             // Account for completed verified writes even on partial failure.
+            self.check_access()?;
             if let Some(error) = outcome.error { return Err(error.into()); }
         }
         Ok(self.stored - before)
@@ -292,6 +308,7 @@ impl Vfs {
             let to = (end-start).min(u64::from(chunk.size)) as usize;
             data.extend_from_slice(&bytes[from..to]);
         }
+        self.check_access()?;
         Ok(data)
     }
 }
@@ -341,6 +358,26 @@ mod tests {
     }
     fn map(v:&Vfs)->u64 { v.lookup(v.lookup(ROOT,"assets").unwrap(),"map.bin").unwrap() }
 
+    #[test]
+    fn revoked_mount_denies_cached_reads_metadata_and_prefetch() {
+        use std::sync::atomic::{AtomicBool,Ordering};
+        let f=fixture(|_|{});let tmp=tempfile::tempdir().unwrap();
+        let log=Arc::new(Mutex::new(Vec::new()));
+        let denied=Arc::new(AtomicBool::new(false));let flag=denied.clone();
+        let mut v=Vfs::open_observed(&f.manifest,Cache::open(tmp.path()).unwrap(),
+            vec![Box::new(Mock{data:f.data.clone(),log:log.clone(),corrupt:false})],&f.hash,u64::MAX,1,
+            Arc::new(move||flag.load(Ordering::Acquire))).unwrap();
+        let ino=map(&v);
+        assert_eq!(v.read(ino,65536,4).unwrap(),b"tail");
+        let before=log.lock().unwrap().len();
+        denied.store(true,Ordering::Release);
+        assert!(matches!(v.read(ino,65536,4),Err(VfsError::Revoked)));
+        assert!(matches!(v.info(ino),Err(VfsError::Revoked)));
+        assert!(matches!(v.children(ROOT),Err(VfsError::Revoked)));
+        assert!(matches!(v.prefetch_range(ino,0,4,100),Err(VfsError::Revoked)));
+        assert!(matches!(v.range_ready(ino,65536,4),Err(VfsError::Revoked)));
+        assert_eq!(log.lock().unwrap().len(),before);
+    }
     #[test]
     fn metadata_does_not_fetch_file_data_and_tail_read_is_lazy() {
         let f=fixture(|_|{}); let tmp=tempfile::tempdir().unwrap();

@@ -66,7 +66,9 @@ mod linux {
         let _lease=approval.cache_session(Path::new(&a[6]), a[9].parse()?)?;
         let cache=Cache::open(Path::new(&a[6]))?;
         let sources:Vec<Source>=a[origin_start..].iter().map(|s|HttpsSource::new(s).map(|x|Box::new(x) as Source)).collect::<Result<_,_>>()?;
-        let mut vfs=Vfs::open(&manifest,cache,sources,&a[7],a[9].parse()?,DEFAULT_WORKERS)?;
+        let live=approval.live_guard(&manifest).into_owned();
+        let mut vfs=Vfs::open_observed(&manifest,cache,sources,&a[7],a[9].parse()?,DEFAULT_WORKERS,
+            std::sync::Arc::new(move||live.stopped()))?;
         if prepare {
             let allowance=vfs.remaining_bytes();
             let stored=vfs.prepare_startup(allowance)?;

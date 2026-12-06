@@ -47,13 +47,31 @@ struct CheckState {
 /// A denied or failed check permanently stops this session. Reopening a
 /// session requires a new authorization check, not a UI override.
 pub struct LiveApproval<'a> {
-    approval:&'a Approval,
-    manifest:&'a VerifiedManifest,
+    _scope: std::marker::PhantomData<(&'a Approval,&'a VerifiedManifest)>,
+    check: SessionCheck,
+}
+/// Owned, sticky session gate suitable for OS filesystem callbacks.
+pub struct SessionCheck {
+    approval_digest:String,
+    package:String,
+    version:u64,
+    manifest_digest:String,
+    expires_unix:u64,
     state:Mutex<CheckState>,
 }
 impl<'a> LiveApproval<'a> {
     pub(super) fn new(approval:&'a Approval,manifest:&'a VerifiedManifest)->Self {
-        Self{approval,manifest,state:Mutex::new(CheckState{last:None,revoked:false})}
+        Self{_scope:std::marker::PhantomData,check:SessionCheck::new(approval,manifest)}
+    }
+    pub fn stopped(&self)->bool { self.check.stopped() }
+    pub fn check_now(&self)->Result<(),PolicyError> { self.check.check_now() }
+    pub fn into_owned(self)->SessionCheck { self.check }
+}
+impl SessionCheck {
+    fn new(approval:&Approval,manifest:&VerifiedManifest)->Self {
+        Self{approval_digest:approval.approval_digest.clone(),package:manifest.0.package.clone(),
+            version:manifest.0.version,manifest_digest:approval.manifest_blake3.clone(),
+            expires_unix:approval.expires_unix,state:Mutex::new(CheckState{last:None,revoked:false})}
     }
     pub fn stopped(&self)->bool { !self.check(false) }
     pub fn check_now(&self)->Result<(),PolicyError> {
@@ -65,7 +83,7 @@ impl<'a> LiveApproval<'a> {
         let Ok(wall)=SystemTime::now().duration_since(UNIX_EPOCH) else {
             state.revoked=true;return false;
         };
-        if wall.as_secs()>=self.approval.expires_unix {
+        if wall.as_secs()>=self.expires_unix {
             state.revoked=true;return false;
         }
         let now=Instant::now();
@@ -73,10 +91,10 @@ impl<'a> LiveApproval<'a> {
             return true;
         }
         state.last=Some(now);
-        if registry::authorize(&self.approval.approval_digest,&self.manifest.0.package,
-            self.manifest.0.version,&self.approval.manifest_blake3,wall.as_secs()).is_err()
+        if registry::authorize(&self.approval_digest,&self.package,
+            self.version,&self.manifest_digest,wall.as_secs()).is_err()
             || !SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|after|
-                after.as_secs()>=wall.as_secs() && after.as_secs()<self.approval.expires_unix) {
+                after.as_secs()>=wall.as_secs() && after.as_secs()<self.expires_unix) {
             state.revoked=true;
         }
         !state.revoked

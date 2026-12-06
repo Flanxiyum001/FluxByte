@@ -172,13 +172,15 @@ impl PeerServer {
 
     pub fn remaining_bytes(&self) -> u64 { self.remaining_bytes }
 
-    fn serve_one(&mut self, tcp: TcpStream, recipient: Option<IpAddr>) -> Result<(), DeliveryError> {
+    fn serve_one(&mut self, tcp: TcpStream, recipient: Option<IpAddr>, stop: &dyn Fn()->bool) -> Result<(), DeliveryError> {
+        if stop() { return Err(DeliveryError::Cancelled); }
         let remote = tcp.peer_addr()?.ip();
         if !recipient.map_or_else(|| private_ip(remote), |allowed| remote == allowed) { return Err(DeliveryError::Peer); }
         let connection = ServerConnection::new(self.config.clone()).map_err(|_| DeliveryError::Peer)?;
         let mut stream = StreamOwned::new(connection, DeadlineSocket::new(tcp));
         while stream.conn.is_handshaking() { stream.conn.complete_io(&mut stream.sock)?; }
         if stream.conn.alpn_protocol() != Some(ALPN) { return Err(DeliveryError::Peer); }
+        if stop() { return Err(DeliveryError::Cancelled); }
         let mut request = Zeroizing::new([0u8; 100]);
         stream.read_exact(request.as_mut())?;
         // Unauthorized callers and unknown hashes receive the same empty reply.
@@ -190,11 +192,15 @@ impl PeerServer {
                 .filter(|c| u64::from(c.size) <= self.remaining_bytes)
                 .and_then(|c| self.cache.read(c).ok().flatten())
         } else { None };
+        if stop() { return Err(DeliveryError::Cancelled); }
         if let Some(data) = payload {
             // Charge before writing, including failed or interrupted sends.
             self.remaining_bytes -= data.len() as u64;
             stream.write_all(&(data.len() as u32).to_be_bytes())?;
-            stream.write_all(&data)?;
+            for part in data.chunks(64 * 1024) {
+                if stop() { return Err(DeliveryError::Cancelled); }
+                stream.write_all(part)?;
+            }
         } else {
             stream.write_all(&0u32.to_be_bytes())?;
         }
@@ -210,7 +216,11 @@ impl PeerServer {
         if !private_ip(listener.local_addr()?.ip()) || max_connections == 0 || max_connections > MAX_CONNECTIONS {
             return Err(DeliveryError::Peer);
         }
-        self.serve_bounded(listener, max_connections, None)
+        self.serve_observed(listener,max_connections,&||false)
+    }
+    pub fn serve_observed(&mut self,listener:TcpListener,max_connections:u32,stop:&dyn Fn()->bool)->Result<(),DeliveryError>{
+        if !private_ip(listener.local_addr()?.ip()) || !(1..=MAX_CONNECTIONS).contains(&max_connections) {return Err(DeliveryError::Peer);}
+        self.serve_bounded(listener,max_connections,None,stop)
     }
     /// WAN mode requires an explicit overlay bind address and one recipient.
     pub fn serve_overlay(&mut self, listener: TcpListener, max_connections: u32, recipient: IpAddr) -> Result<(), DeliveryError> {
@@ -218,14 +228,31 @@ impl PeerServer {
         if !overlay_ip(local) || !overlay_ip(recipient) || local == recipient || max_connections == 0 || max_connections > MAX_CONNECTIONS {
             return Err(DeliveryError::Peer);
         }
-        self.serve_bounded(listener, max_connections, Some(recipient))
+        self.serve_overlay_observed(listener,max_connections,recipient,&||false)
     }
-    fn serve_bounded(&mut self, listener: TcpListener, max_connections: u32, recipient: Option<IpAddr>) -> Result<(), DeliveryError> {
+    pub fn serve_overlay_observed(&mut self,listener:TcpListener,max_connections:u32,recipient:IpAddr,stop:&dyn Fn()->bool)->Result<(),DeliveryError>{
+        let local=listener.local_addr()?.ip();
+        if !overlay_ip(local)||!overlay_ip(recipient)||local==recipient||!(1..=MAX_CONNECTIONS).contains(&max_connections){return Err(DeliveryError::Peer);}
+        self.serve_bounded(listener,max_connections,Some(recipient),stop)
+    }
+    fn serve_bounded(&mut self, listener: TcpListener, max_connections: u32, recipient: Option<IpAddr>,stop:&dyn Fn()->bool) -> Result<(), DeliveryError> {
+        listener.set_nonblocking(true)?;
         for _ in 0..max_connections {
+            if stop(){return Err(DeliveryError::Cancelled);}
             if self.remaining_bytes == 0 { break; }
-            let (tcp, _) = listener.accept()?;
+            let tcp=loop {
+                if stop(){return Err(DeliveryError::Cancelled);}
+                match listener.accept(){
+                    Ok((tcp,_))=>break tcp,
+                    Err(e) if e.kind()==io::ErrorKind::WouldBlock=>std::thread::sleep(Duration::from_millis(100)),
+                    Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+                    Err(e)=>return Err(e.into()),
+                }
+            };
+            tcp.set_nonblocking(false)?;
             // Failures do not crash the service. Never log credentials or hashes.
-            let _ = self.serve_one(tcp, recipient);
+            let _ = self.serve_one(tcp, recipient,stop);
+            if stop(){return Err(DeliveryError::Cancelled);}
         }
         Ok(())
     }
@@ -271,6 +298,22 @@ mod tests {
         (source, root, addr, worker)
     }
 
+    #[test]
+    fn observed_server_stops_even_without_connections() {
+        use std::sync::atomic::{AtomicBool,Ordering};
+        let tmp=tempfile::tempdir().unwrap();
+        let m=manifest(chunk(b"boot"));
+        let generated=rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key=PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into();
+        let mut server=PeerServer::new(&m,Cache::open(tmp.path()).unwrap(),vec![generated.cert.der().clone()],key,token(7),4).unwrap();
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let stopped=Arc::new(AtomicBool::new(false));
+        let signal=stopped.clone();
+        let worker=std::thread::spawn(move||server.serve_observed(listener,1,&||signal.load(Ordering::Acquire)));
+        std::thread::sleep(Duration::from_millis(150));
+        stopped.store(true,Ordering::Release);
+        assert!(matches!(worker.join().unwrap(),Err(DeliveryError::Cancelled)));
+    }
     #[test]
     fn loopback_tls_transfer_and_cache() {
         let (source, _, _, worker) = fixture(4, 1);
