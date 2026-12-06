@@ -261,6 +261,19 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_paced_source_never_runs_unlimited_and_cache_hits_need_no_pacing(){
+        let (m,data)=fixture();let tmp=tempfile::tempdir().unwrap();
+        let cache=Cache::open(tmp.path()).unwrap();
+        let log=Arc::new(Mutex::new(Vec::new()));
+        let mut pool=SourcePool::new(vec![mock(&data,&log,0,false)],1).unwrap().with_payload_rate(PayloadRate::new(256).unwrap());
+        assert!(matches!(pool.deliver(&m,&cache,Selection::All,m.total_bytes()),Err(DeliveryError::RateUnsupported)));
+        assert!(log.lock().unwrap().is_empty());
+        for c in m.plan(){cache.store(c,data.get(&c.hash).unwrap()).unwrap();}
+        let report=pool.deliver(&m,&cache,Selection::All,0).unwrap();
+        assert_eq!(report.delivery.cache_hit_bytes,m.total_bytes());
+        assert_eq!(report.delivery.stored_bytes,0);
+    }
+    #[test]
     fn adaptive_window_is_bounded_and_reacts_to_pressure(){
         let mut w=AdaptiveWindow::new(4);
         let fast=Duration::from_millis(100);
