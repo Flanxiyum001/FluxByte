@@ -28,14 +28,14 @@ jobs:
       - name: Compile and test Linux FUSE adapter
         if: runner.os == 'Linux'
         run: cargo +stable test --all-targets --features linux-fuse
-      - name: Linux FUSE smoke test (when runner supports FUSE)
+      - name: Linux FUSE smoke test (required)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]] || ! command -v fusermount3 >/dev/null; then
-            echo "FUSE device/helper unavailable; mount smoke test skipped."
-            exit 0
+            echo "FUSE device/helper unavailable; required mount smoke test cannot run."
+            exit 1
           fi
           cargo +stable build --features linux-fuse --bin fluxbyte-vfs
           mnt="$(mktemp -d)"
