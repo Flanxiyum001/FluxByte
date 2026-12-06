@@ -35,7 +35,7 @@ fn external_cli_denies_unapproved_content_and_allows_exact_offline_fixture() {
     let mut approval=serde_json::json!({"schema":1,"distribution":"independent","package":"independent-test",
         "manifest_blake3":blake3::hash(&bytes).to_hex().to_string(),
         "publisher_key_blake3":blake3::hash(&vk.to_bytes()).to_hex().to_string(),
-        "expires_unix":now+3600,"operation":"fetch","max_bytes":0,"cache_dir":cache.to_str().unwrap(),
+        "expires_unix":now+3600,"operation":"fetch","max_bytes":0,"max_cache_bytes":payload.len(),"cache_dir":cache.to_str().unwrap(),
         "origins":[],"peer_endpoints":[],"redistribution_authorized":false,"index_hash":null,"mount_target":null});
     let write_policy = |value:&serde_json::Value| { fs::write(&policy,serde_json::to_vec(value).unwrap()).unwrap(); private(&policy,0o600); };
     let state = tmp.path().join("fluxbyte-policy-state");
@@ -106,6 +106,12 @@ fn external_cli_denies_unapproved_content_and_allows_exact_offline_fixture() {
     assert!(child.status.success(),"{}",String::from_utf8_lossy(&child.stdout));
     assert!(String::from_utf8_lossy(&child.stdout).contains("live_registry_child ... ok"));
     assert!(run(true,&[]).status.success());
+    let quota_file=cache.join(blake3::hash(b"extra").to_hex().to_string());
+    fs::write(&quota_file,b"extra").unwrap();
+    let quota=run(true,&[]);
+    assert!(!quota.status.success());
+    assert!(String::from_utf8_lossy(&quota.stderr).contains("cache payload quota"));
+    fs::remove_file(quota_file).unwrap();
     fs::write(cache.join("appmanifest_123.acf"),b"not a FluxByte chunk").unwrap();
     assert!(!run(true,&[]).status.success());
 }
