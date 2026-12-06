@@ -8,10 +8,11 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration,UNIX_EPOCH};
 
-const TTL: Duration=Duration::from_secs(1);
+const TTL: Duration=Duration::ZERO;
 
 fn errno(error:VfsError)->i32 {
     match error {
+        VfsError::Revoked=>libc::EACCES,
         VfsError::NotFound=>libc::ENOENT,
         VfsError::NotDirectory=>libc::ENOTDIR,
         VfsError::NotFile=>libc::EISDIR,
@@ -47,7 +48,8 @@ impl Filesystem for Adapter {
         }
         match self.vfs.info(ino) {
             Ok(i) if i.directory=>reply.error(libc::EISDIR),
-            Ok(_)=>reply.opened(ino,0),
+            // FOPEN_DIRECT_IO: do not satisfy later reads from the kernel page cache.
+            Ok(_)=>reply.opened(ino,1),
             Err(e)=>reply.error(errno(e)),
         }
     }
