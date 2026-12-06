@@ -68,6 +68,11 @@ impl Approval {
         if !path.is_absolute() || !fs::symlink_metadata(path)?.is_file() || protected_component(path) {
             return Err(denied());
         }
+        if protected_component(&path.canonicalize()?) { return Err(denied()); }
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::metadata(path)?.permissions().mode() & 0o077 != 0 { return Err(denied()); }
+        }
         let mut bytes = Vec::new();
         fs::File::open(path)?.take(MAX_APPROVAL+1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_APPROVAL { return Err(denied()); }
@@ -89,7 +94,8 @@ impl Approval {
         }
         // Reject any unrelated files, directories, links or special entries.
         // A dedicated cache must contain only regular content-addressed chunks.
-        for entry in fs::read_dir(actual)? {
+        for (count, entry) in fs::read_dir(actual)?.enumerate() {
+            if count >= crate::MAX_ENTRIES { return Err(PolicyError::Endpoint); }
             let entry = entry?;
             if !entry.file_type()?.is_file() || !entry.file_name().to_str().is_some_and(valid_hash) {
                 return Err(PolicyError::Endpoint);
