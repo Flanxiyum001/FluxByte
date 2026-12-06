@@ -5,6 +5,7 @@ use crate::{verify_chunk, Chunk, VerifiedManifest};
 use crate::delivery::{Cache, ChunkSource, DeliveryError, Report, Selection, MAX_SOURCES, ATTEMPTS_PER_SOURCE};
 use std::sync::Mutex;
 use std::thread;
+use std::time::{Duration,Instant};
 
 pub const MAX_WORKERS: usize = 8;
 pub const DEFAULT_WORKERS: usize = 4;
@@ -13,6 +14,28 @@ pub type Source = Box<dyn ChunkSource + Send>;
 pub struct SourcePool {
     sources: Vec<Mutex<Source>>,
     width: usize,
+    adaptive: bool,
+}
+
+// Conservative application-layer concurrency control, not a wire-rate cap.
+// Start at one request; probe up on two clean batches; halve on retries or
+// a substantial drop in measured verified payload throughput. Cache hits
+// never count as network observations.
+struct AdaptiveWindow { limit:usize, current:usize, clean:u8, baseline:Option<f64> }
+impl AdaptiveWindow {
+    fn new(limit:usize)->Self{Self{limit,current:1,clean:0,baseline:None}}
+    fn observe(&mut self,bytes:u64,elapsed:Duration,retries:bool){
+        if bytes==0{return;}
+        let rate=bytes as f64/elapsed.as_secs_f64().max(0.001);
+        let slowdown=self.baseline.is_some_and(|base|rate<base*0.60);
+        if retries || slowdown {
+            self.current=(self.current/2).max(1);self.clean=0;self.baseline=Some(rate);
+        }else{
+            self.baseline=Some(self.baseline.map_or(rate,|base|base*0.75+rate*0.25));
+            self.clean=self.clean.saturating_add(1);
+            if self.clean>=2{self.current=(self.current+1).min(self.limit);self.clean=0;}
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -26,6 +49,7 @@ pub struct ParallelReport {
 pub(crate) struct BatchOutcome {
     pub report: ParallelReport,
     pub error: Option<DeliveryError>,
+    retries: bool,
 }
 
 impl ParallelReport {
@@ -47,10 +71,13 @@ impl SourcePool {
         if sources.len() > MAX_SOURCES { return Err(DeliveryError::SourceCount); }
         if !(1..=MAX_WORKERS).contains(&workers) { return Err(DeliveryError::WorkerCount); }
         let width = workers.min(sources.len()).max(1);
-        Ok(Self { sources: sources.into_iter().map(Mutex::new).collect(), width })
+        Ok(Self { sources: sources.into_iter().map(Mutex::new).collect(), width,adaptive:false })
     }
 
     pub fn width(&self) -> usize { self.width }
+    /// Opt-in adaptation for deliver()/deliver_observed(), keeping the
+    /// configured worker count as a hard ceiling. VFS batch sizing unchanged.
+    pub fn with_adaptive_window(mut self)->Self{self.adaptive=true;self}
 
     /// Complete the startup group before scheduling any deferred chunk.
     /// A pool must be used by only one delivery/session at a time; each
@@ -74,12 +101,19 @@ impl SourcePool {
         let plan = manifest.plan();
         let mut report = ParallelReport::new(self.sources.len());
         let mut offset = 0usize;
+        let mut window=AdaptiveWindow::new(self.width);
         for startup in [true, false] {
             if !startup && selection == Selection::Startup { break; }
             let group: Vec<_> = plan.iter().filter(|c| c.startup == startup).map(|c| (**c).clone()).collect();
-            for batch in group.chunks(self.width) {
+            let mut pos=0;
+            while pos<group.len(){
                 if stop() { return Err(DeliveryError::Cancelled); }
+                let width=if self.adaptive{window.current}else{self.width};
+                let end=(pos+width).min(group.len());let batch=&group[pos..end];
+                let started=Instant::now();
                 let outcome = self.batch(cache, batch, max_missing_bytes.saturating_sub(report.delivery.stored_bytes), offset, stop);
+                if self.adaptive && outcome.error.is_none(){window.observe(outcome.report.delivery.stored_bytes,started.elapsed(),outcome.retries);}
+                pos=end;
                 offset = offset.wrapping_add(batch.len());
                 report.add(outcome.report);
                 progress(&report.delivery);
@@ -91,7 +125,7 @@ impl SourcePool {
     }
 
     fn fetch(&self, cache: &Cache, chunk: &Chunk, primary: usize,
-        stop: &(dyn Fn() -> bool + Sync)) -> Result<Option<usize>, DeliveryError>
+        stop: &(dyn Fn() -> bool + Sync)) -> Result<Option<(usize,bool)>, DeliveryError>
     {
         let count = self.sources.len();
         for step in 0..count {
@@ -100,14 +134,14 @@ impl SourcePool {
             // Only one source mutex is ever held. Distinct workers can fetch
             // simultaneously; fallbacks serialize on an already busy source.
             let source = self.sources[index].lock().map_err(|_| DeliveryError::WorkerFailed)?;
-            for _ in 0..ATTEMPTS_PER_SOURCE {
+            for attempt in 0..ATTEMPTS_PER_SOURCE {
                 if stop() { return Ok(None); }
                 if let Ok(data) = source.fetch(chunk) {
                     if verify_chunk(chunk, &data).is_ok() {
                         drop(source);
                         // Finish a verified in-flight write even after cancel.
                         cache.store(chunk, &data)?;
-                        return Ok(Some(index));
+                        return Ok(Some((index,step>0 || attempt>0)));
                     }
                 }
             }
@@ -124,9 +158,10 @@ impl SourcePool {
         let mut report = ParallelReport::new(self.sources.len());
         let mut error = None;
         let mut reserved = 0u64;
+        let mut retries=false;
         let mut jobs = Vec::new();
         if chunks.len() > self.width {
-            return BatchOutcome { report, error: Some(DeliveryError::WorkerCount) };
+            return BatchOutcome { report, error: Some(DeliveryError::WorkerCount),retries };
         }
         for chunk in chunks {
             if stop() { break; }
@@ -164,7 +199,8 @@ impl SourcePool {
             }
             for (chunk, handle) in handles {
                 match handle.join() {
-                    Ok(Ok(Some(source))) => {
+                    Ok(Ok(Some((source,retried)))) => {
+                        retries|=retried;
                         let size = u64::from(chunk.size);
                         report.delivery.stored_bytes += size;
                         report.delivery.verified_bytes += size;
@@ -177,7 +213,7 @@ impl SourcePool {
                 }
             }
         });
-        BatchOutcome { report, error }
+        BatchOutcome { report, error,retries }
     }
 }
 
@@ -218,6 +254,30 @@ mod tests {
         Box::new(Mock { data: data.clone(), log: log.clone(), id, corrupt })
     }
 
+    #[test]
+    fn adaptive_window_is_bounded_and_reacts_to_pressure(){
+        let mut w=AdaptiveWindow::new(4);
+        let fast=Duration::from_millis(100);
+        assert_eq!(w.current,1);
+        for _ in 0..10{w.observe(1000,fast,false);}
+        assert_eq!(w.current,4);
+        w.observe(1000,fast,true);assert_eq!(w.current,2);
+        w.observe(1000,Duration::from_secs(2),false);assert_eq!(w.current,1);
+        for _ in 0..20{w.observe(0,fast,false);}
+        assert_eq!(w.current,1);
+    }
+    #[test]
+    fn adaptive_delivery_preserves_priority_and_verification(){
+        let (m,data)=fixture();let tmp=tempfile::tempdir().unwrap();
+        let log=Arc::new(Mutex::new(Vec::new()));
+        let mut pool=SourcePool::new(vec![mock(&data,&log,0,false),mock(&data,&log,1,false)],2).unwrap().with_adaptive_window();
+        let report=pool.deliver(&m,&Cache::open(tmp.path()).unwrap(),Selection::All,m.total_bytes()).unwrap();
+        assert_eq!(report.delivery.verified_chunks,4);
+        assert_eq!(report.delivery.verified_bytes,m.total_bytes());
+        let entries=log.lock().unwrap();
+        assert!(entries[..2].iter().all(|(_,startup)|*startup));
+        assert!(entries[2..].iter().all(|(_,startup)|!*startup));
+    }
     #[test]
     fn two_sources_are_in_flight_at_once() {
         struct Gate { data: HashMap<String,Vec<u8>>, entered: mpsc::Sender<usize>, release: mpsc::Receiver<()>, id: usize }
