@@ -13,7 +13,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-const USAGE: &str = "fluxbyte-peer serve --authorized-content MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE BIND CERT_PEM KEY_PEM TOKEN_FILE UPLOAD_BYTES MAX_CONNECTIONS [--discover PREFIX | --overlay RECIPIENT_IP | --direct-wan RECIPIENT_IP]\nfluxbyte-peer discover LOCAL_IPV4 PREFIX\nfluxbyte-peer fetch startup|all MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES [--overlay | --direct-wan] [--workers N] [--adaptive] [--peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE | --overlay-peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE]... [HTTPS_ORIGIN ...]";
+const USAGE: &str = "fluxbyte-peer serve --authorized-content MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE BIND CERT_PEM KEY_PEM TOKEN_FILE UPLOAD_BYTES MAX_CONNECTIONS [--discover PREFIX | --overlay RECIPIENT_IP | --direct-wan RECIPIENT_IP]\nfluxbyte-peer discover LOCAL_IPV4 PREFIX\nfluxbyte-peer fetch startup|all MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR|directory SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES [--overlay | --direct-wan | --directory] [--workers N] [--adaptive] [--peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE | --overlay-peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE]... [HTTPS_ORIGIN ...]";
 
 fn decode<const N: usize>(s: &str) -> Result<[u8; N], io::Error> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid hex");
@@ -65,7 +65,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let m = VerifiedManifest::verify(&bytes, &Signature::from_bytes(&decode::<64>(&a[3])?), &publisher_key, &a[5], a[6].parse()?)?;
     let approval = Approval::load()?;
     approval.authorize(&m, &bytes, &publisher_key, operation, Path::new(&a[7]), a[12].parse()?)?;
-    approval.peer(&a[8])?;
+    let directory_mode=a[0]=="fetch"&&a[8]=="directory"&&a.get(13).map(String::as_str)==Some("--directory");
+    if !directory_mode{approval.peer(&a[8])?;}
     let _lease = approval.cache_session(Path::new(&a[7]), a[12].parse()?)?;
     let cache = Cache::open(Path::new(&a[7]))?;
     if a[0] == "serve" && a[1] == "--authorized-content" && (a.len() == 14 || (a.len() == 16 && matches!(a[14].as_str(), "--discover" | "--overlay" | "--direct-wan"))) {
@@ -119,19 +120,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         let overlay = a.get(13).map(String::as_str) == Some("--overlay");
         let direct=a.get(13).map(String::as_str)==Some("--direct-wan");
-        let primary=if direct {
+        let mut discovered=None;
+        let primary=if direct || directory_mode {
             let mut roots=rustls_pemfile::certs(&mut Cursor::new(read_limited(&a[10],64*1024)?))
                 .collect::<Result<Vec<_>,_>>()?;
             if roots.len()!=1{return Err("exactly one paired certificate required".into());}
             let secret=token_bytes(&a[11])?;
-            let permit=approval.direct_wan(&m,&bytes,&publisher_key,Path::new(&a[7]),a[12].parse()?,a[8].parse()?,None,roots[0].as_ref(),&secret,false)?;
-            PeerSource::new_direct(&permit,&a[9],roots.remove(0),ShareToken::new(*secret)?)?
+            if directory_mode {
+                let found=approval.discover_peer(&m,&bytes,&publisher_key,Path::new(&a[7]),a[12].parse()?,roots[0].as_ref(),&secret)?;
+                let source=PeerSource::new_direct(found.permit(),&a[9],roots.remove(0),ShareToken::new(*secret)?)?;
+                discovered=Some(found);
+                println!("Signed directory matched the provisioned peer pairing.");
+                source
+            }else{
+                let permit=approval.direct_wan(&m,&bytes,&publisher_key,Path::new(&a[7]),a[12].parse()?,a[8].parse()?,None,roots[0].as_ref(),&secret,false)?;
+                PeerSource::new_direct(&permit,&a[9],roots.remove(0),ShareToken::new(*secret)?)?
+            }
         }else{peer_source(&a[8..12],overlay)?};
         let mut sources:Vec<Source>=vec![Box::new(primary)];
         let mut workers = DEFAULT_WORKERS;
         let mut explicit_workers = false;
         let mut adaptive=false;
-        let mut i = if overlay || direct { 14 } else { 13 };
+        let mut i = if overlay || direct || directory_mode { 14 } else { 13 };
         while i < a.len() {
             if a[i]=="--adaptive" {
                 if adaptive{return Err("duplicate --adaptive".into());}
@@ -141,6 +151,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 workers = a.get(i+1).ok_or("missing worker count")?.parse()?;
                 explicit_workers = true;
                 i += 2;
+            } else if directory_mode {
+                return Err("Directory mode permits only its exact paired source; no additional endpoints".into());
             } else if matches!(a[i].as_str(), "--peer" | "--overlay-peer") {
                 let args = a.get(i+1..i+5).ok_or("missing peer address/name/trust/token")?;
                 if sources.len() >= 16 { return Err("too many sources".into()); }
@@ -157,8 +169,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut pool = SourcePool::new(sources, workers)?.with_operator_payload_rate()?;
         if adaptive{pool=pool.with_adaptive_window();}
         let live = approval.live_guard(&m);
-        let result = pool.deliver_observed(&m, &cache, selection, a[12].parse()?, &|| live.stopped(), |_| {});
+        let result = pool.deliver_observed(&m, &cache, selection, a[12].parse()?, &|| discovered.as_ref().is_some_and(|d|d.stopped()) || live.stopped(), |_| {});
         live.check_now()?;
+        if discovered.as_ref().is_some_and(|d|d.stopped()){return Err("Signed peer directory session expired; restart explicitly".into());}
         let result = result?;
         for (i, bytes) in result.source_bytes.iter().enumerate() { println!("Source {}: {} stored bytes", i+1, bytes); }
         let report = result.delivery;
