@@ -391,6 +391,13 @@ mod tests {
         assert!(matches!(worker.join().unwrap(),Err(DeliveryError::Cancelled)));
     }
     #[test]
+    fn paced_peer_keeps_authentication_and_chunk_verification(){
+        let (source,_,_,worker)=fixture(4,1);
+        let rate=PayloadRate::new(256).unwrap();
+        assert_eq!(source.fetch_paced(&chunk(b"boot"),&rate,&||false).unwrap(),b"boot");
+        assert_eq!(worker.join().unwrap(),0);
+    }
+    #[test]
     fn paired_relay_carries_end_to_end_authenticated_peer_tls(){
         use crate::relay::relay_once;
         let tmp=tempfile::tempdir().unwrap();
