@@ -1,13 +1,65 @@
 //! Signed independent-content authorization registry and local rollback ledger.
 //! The independently provisioned authority is not a store or anti-cheat provider.
 use super::{canonical_dir, denied, protected_component, PolicyError};
-use crate::valid_hash;
+use crate::{valid_hash, delivery::platform_host};
+use reqwest::{blocking::Client, redirect::Policy, Url};
+use std::time::{Duration,SystemTime,UNIX_EPOCH};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io::{Read, Write}, path::{Path, PathBuf}};
 
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 const MAX_GRANTS: usize = 4096;
+const MAX_ENVELOPE: u64 = 4 * MAX_FILE;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    registry: String,
+    signature: String,
+}
+fn decode_envelope(bytes:&[u8])->Result<(Vec<u8>,Signature),PolicyError> {
+    if bytes.len() as u64>MAX_ENVELOPE {return Err(PolicyError::Registry);}
+    let e:Envelope=serde_json::from_slice(bytes).map_err(|_|PolicyError::Registry)?;
+    if e.registry.len() as u64>MAX_FILE {return Err(PolicyError::Registry);}
+    let sig=Signature::from_bytes(&hex::<64>(&e.signature)?);
+    Ok((e.registry.into_bytes(),sig))
+}
+fn endpoint(value:&str)->Result<Url,PolicyError> {
+    let url=Url::parse(value).map_err(|_|PolicyError::Registry)?;
+    if url.scheme()!="https" || url.host_str().is_none() || url.host_str().is_some_and(platform_host)
+        || url.cannot_be_a_base() || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some() {
+        return Err(PolicyError::Registry);
+    }
+    Ok(url)
+}
+fn client_builder()->reqwest::blocking::ClientBuilder {
+    Client::builder().use_rustls_tls().https_only(true).redirect(Policy::none()).no_proxy()
+        .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5))
+}
+fn fetch(url:Url)->Result<Vec<u8>,PolicyError> {
+    let client=client_builder().build().map_err(|_|PolicyError::Registry)?;
+    fetch_with_client(&client,url)
+}
+fn fetch_with_client(client:&Client,url:Url)->Result<Vec<u8>,PolicyError> {
+    let response=client.get(url).header(reqwest::header::ACCEPT_ENCODING,"identity")
+        .header(reqwest::header::CACHE_CONTROL,"no-cache, no-store")
+        .send().map_err(|_|PolicyError::Registry)?;
+    if response.status()!=reqwest::StatusCode::OK
+        || response.headers().get_all(reqwest::header::CONTENT_ENCODING).iter().any(|v|v.as_bytes()!=b"identity")
+        || response.content_length().is_some_and(|n|n>MAX_ENVELOPE) {
+        return Err(PolicyError::Registry);
+    }
+    let mut bytes=Vec::new();
+    response.take(MAX_ENVELOPE+1).read_to_end(&mut bytes).map_err(|_|PolicyError::Registry)?;
+    if bytes.len() as u64>MAX_ENVELOPE {return Err(PolicyError::Registry);}
+    Ok(bytes)
+}
+fn now_unix()->Result<u64,PolicyError> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|PolicyError::Registry)?.as_secs())
+}
+
 const MAX_AGE: u64 = 24 * 60 * 60;
 
 #[derive(Deserialize)]
@@ -114,9 +166,25 @@ impl Drop for Lock {
 }
 
 pub(super) fn authorize(approval_digest:&str, package:&str, version:u64, manifest:&str, now:u64) -> Result<(),PolicyError> {
-    let bytes=read(&env_path("FLUXBYTE_REGISTRY")?,MAX_FILE)?;
-    let sig=read(&env_path("FLUXBYTE_REGISTRY_SIGNATURE")?,64)?;
-    let sig=Signature::from_bytes(&sig.try_into().map_err(|_| PolicyError::Registry)?);
+    // Remote mode is opt-in, exclusively operator configured, and never
+    // falls back to local files or a previously downloaded snapshot.
+    let remote=match std::env::var_os("FLUXBYTE_REGISTRY_URL") {
+        Some(value)=>Some(endpoint(value.to_str().ok_or(PolicyError::Registry)?)?),
+        None=>None,
+    };
+    let (bytes,sig,snapshot)=if let Some(url)=remote {
+        let envelope=fetch(url)?;
+        let (bytes,sig)=decode_envelope(&envelope)?;
+        (bytes,sig,Some(envelope))
+    } else {
+        let bytes=read(&env_path("FLUXBYTE_REGISTRY")?,MAX_FILE)?;
+        let sig=read(&env_path("FLUXBYTE_REGISTRY_SIGNATURE")?,64)?;
+        let sig=Signature::from_bytes(&sig.try_into().map_err(|_|PolicyError::Registry)?);
+        (bytes,sig,None)
+    };
+    let current=now_unix()?;
+    if current<now {return Err(PolicyError::Rollback);}
+    let now=current;
     let key=read(&env_path("FLUXBYTE_AUTHORITY_KEY")?,64)?;
     let key=std::str::from_utf8(&key).map_err(|_| PolicyError::Registry)?;
     let key=VerifyingKey::from_bytes(&hex::<32>(key)?).map_err(|_| PolicyError::Registry)?;
@@ -144,6 +212,23 @@ pub(super) fn authorize(approval_digest:&str, package:&str, version:u64, manifes
     // Persist even when this approval is revoked: a newer valid registry must
     // not be forgotten simply because it denies the requested package.
     ledger.save(&dir,&path)?;
+    if let Some(envelope)=snapshot {
+        // Single atomic file contains both exact signed bytes and signature.
+        // The snapshot is diagnostic only, never a fallback authorization.
+        let target=dir.join("remote-registry.json");
+        match fs::symlink_metadata(&target) {
+            Ok(m) if !m.is_file()=>return Err(PolicyError::Registry),
+            Ok(_)=>{},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        let mut tmp=tempfile::NamedTempFile::new_in(&dir)?;
+        tmp.write_all(&envelope)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&target).map_err(|e|e.error)?;
+        #[cfg(unix)]
+        fs::File::open(&dir)?.sync_all()?;
+    }
     if !registry.approval_digests.iter().any(|v| v==approval_digest) { return Err(PolicyError::Registry); }
     ledger.package(package,version,manifest)?;
     ledger.save(&dir,&path)?;
@@ -154,6 +239,91 @@ pub(super) fn authorize(approval_digest:&str, package:&str, version:u64, manifes
 mod tests {
     use super::*;
     use ed25519_dalek::Signer;
+    // Real TLS on loopback; test-only root, never configured by production.
+    fn tls_response(response:Vec<u8>)->Result<Vec<u8>,PolicyError> {
+        use std::{net::TcpListener,sync::Arc};
+        use rustls::{ServerConfig,ServerConnection,StreamOwned,pki_types::PrivatePkcs8KeyDer};
+        let generated=rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let root=generated.cert.der().clone();
+        let private=PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into();
+        let config=ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+            .with_single_cert(vec![root.clone()],private).unwrap();
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let port=listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let worker=std::thread::spawn(move|| {
+            let deadline=std::time::Instant::now()+Duration::from_secs(8);
+            let tcp=loop {
+                match listener.accept() {
+                    Ok((tcp,_))=>break tcp,
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && std::time::Instant::now()<deadline=>
+                        std::thread::sleep(Duration::from_millis(10)),
+                    Err(e)=>panic!("TLS fixture accept: {e}"),
+                }
+            };
+            tcp.set_nonblocking(false).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut stream=StreamOwned::new(ServerConnection::new(Arc::new(config)).unwrap(),tcp);
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len()<8192 {
+                let mut byte=[0];
+                stream.read_exact(&mut byte).expect("TLS fixture request read");
+                request.push(byte[0]);
+            }
+            assert!(request.starts_with(b"GET /registry HTTP/1.1\r\n"));
+            let _=stream.write_all(&response);
+            stream.conn.send_close_notify();
+            let _=stream.flush();
+        });
+        let client=client_builder().add_root_certificate(reqwest::Certificate::from_der(root.as_ref()).unwrap())
+            .resolve("localhost",std::net::SocketAddr::from(([127,0,0,1],port))).build().unwrap();
+        let result=fetch_with_client(&client,endpoint(&format!("https://localhost:{port}/registry")).unwrap());
+        worker.join().unwrap();
+        result
+    }
+    #[test]
+    fn real_https_transport_rejects_redirect_encoding_and_oversize() {
+        assert_eq!(tls_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec()).unwrap(),b"{}");
+        for response in [
+            b"HTTP/1.1 302 Found\r\nLocation: https://localhost:1/registry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",MAX_ENVELOPE+1).into_bytes(),
+        ] {
+            assert!(tls_response(response).is_err());
+        }
+    }
+    #[test]
+    fn remote_endpoint_policy() {
+        for bad in ["http://example.invalid/registry","https://user@example.invalid/registry",
+            "https://example.invalid/registry?token=x","https://example.invalid/registry#x",
+            "https://cdn.steamcontent.com/registry","file:///tmp/registry"] {
+            assert!(endpoint(bad).is_err(),"{bad}");
+        }
+        assert!(endpoint("https://example.invalid/registry").is_ok());
+    }
+    #[test]
+    fn envelope_exact_bytes_and_bounds() {
+        let key=SigningKey::from_bytes(&[23;32]);
+        let original=r#"{"schema":1,"sequence":2,"issued_unix":100,"expires_unix":200,"approval_digests":[]}"#;
+        let mut message=b"fluxbyte-approval-registry-v1\0".to_vec();
+        message.extend_from_slice(original.as_bytes());
+        let signature=key.sign(&message).to_bytes().iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let envelope=serde_json::json!({"registry":original,"signature":signature});
+        let encoded=serde_json::to_vec(&envelope).unwrap();
+        let (bytes,sig)=decode_envelope(&encoded).unwrap();
+        assert_eq!(bytes,original.as_bytes());
+        assert!(verify_registry(&bytes,&sig,&key.verifying_key(),150).is_ok());
+        let mut altered=envelope.clone();altered["registry"]="{}".into();
+        let (bytes,sig)=decode_envelope(&serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert!(verify_registry(&bytes,&sig,&key.verifying_key(),150).is_err());
+        let mut unknown=envelope.clone();unknown["url"]="https://example.invalid".into();
+        assert!(decode_envelope(&serde_json::to_vec(&unknown).unwrap()).is_err());
+        assert!(decode_envelope(&vec![0;MAX_ENVELOPE as usize+1]).is_err());
+        let mut large=envelope;large["registry"]="x".repeat(MAX_FILE as usize+1).into();
+        assert!(decode_envelope(&serde_json::to_vec(&large).unwrap()).is_err());
+    }
     #[test]
     fn signature_expiry_and_rollback() {
         let key=SigningKey::from_bytes(&[23;32]);
