@@ -1,0 +1,7 @@
+# Transfer performance matrix
+
+Run `cargo +stable run --release --example transfer_matrix` on Windows, Linux or macOS. The harness creates a fresh 4 MiB synthetic package (16 verified 256 KiB chunks, two marked startup) and three loopback TLS peers with artificial per-request delays of 0, 15 and 60 ms. It compares fixed scheduling, adaptive scheduling and adaptive scheduling with a shared 2048 KiB/s application payload cap. Each configuration has a fresh cache and its own temporary credentials.
+
+Each line is a JSON report containing OS and architecture, scheduling mode, rate preference, source delays, payload and startup bytes, startup readiness and full completion time in milliseconds, verified payload MiB/s, per-source verified bytes and warm-cache verification time. Exact verified totals, source accounting, startup progress and cache reuse are mandatory assertions. Performance timing is observational, not a hardware-dependent pass threshold. No commercial launcher, public peer, game files or permanent user cache is accessed.
+
+The same matrix runs on all three CI operating systems. The artificial request delays are not packet-level RTT or real WAN congestion. This is a reproducible baseline for later authorized cross-machine experiments; physical LAN/WAN, realistic large independent asset packs, disk variability, packet loss, relay and NAT behavior still require separate validation. Do not interpret these results as commercial game download or instant-play performance.
