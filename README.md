@@ -23,7 +23,7 @@ This is not a launcher, game installer, or a production security boundary. It do
 
 ## Account protection: independent content only
 
-Commercial launcher integrations are disabled. External CLI transfers and mounts require an expiring, exact local approval record via `FLUXBYTE_APPROVAL`; the desktop launcher requires the same record. Use a dedicated private `fluxbyte-cache` directory. Do not use with protected games or live gaming accounts. See [platform safety and approval schema](docs/platform-safety.md) before using any external content. A local approval is not a platform authorization.
+Commercial launcher integrations are disabled. External CLI transfers and mounts require an expiring, exact local approval record via `FLUXBYTE_APPROVAL`; the desktop launcher requires the same record. Use a dedicated private `fluxbyte-cache` directory. Do not use with protected games or live gaming accounts. See [platform safety and approval schema](docs/platform-safety.md) before using any external content. A local approval is not a platform authorization. A separately trusted signed registry (24-hour validity) and persistent rollback ledger are also required; see the same guide for provisioning. The GUI inherits the trusted registry configuration.
 
 ## Try the prototype
 
