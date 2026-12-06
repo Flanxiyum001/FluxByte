@@ -117,7 +117,7 @@ fn deliver(shared:&Shared,manifest:&VerifiedManifest,cache:&Cache,sources:Vec<So
     let mut pool=SourcePool::new(sources,DEFAULT_WORKERS)?;
     // External transfers adapt within the existing worker ceiling. The
     // offline demo keeps deterministic fixed scheduling.
-    if live.is_some(){pool=pool.with_adaptive_window();}
+    if live.is_some(){pool=pool.with_adaptive_window().with_operator_payload_rate()?;}
     let started=Instant::now();
     let result=pool.deliver_observed(manifest,cache,selection,budget,&|| {
         shared.cancel.load(Ordering::Acquire) || live.is_some_and(|grant|grant.stopped())
