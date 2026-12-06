@@ -1,10 +1,13 @@
 {
   "identifier": "main",
-  "description": "Local dashboard only; no shell, filesystem, network or external URL plugin access.",
+  "description": "Only four narrow native delivery commands; no generic system permissions or remote access.",
   "windows": [
     "main"
   ],
   "permissions": [
-    "core:default"
+    "allow-status",
+    "allow-provisioned",
+    "allow-start",
+    "allow-cancel"
   ]
 }
