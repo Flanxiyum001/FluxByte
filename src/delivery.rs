@@ -40,6 +40,8 @@ pub enum DeliveryError {
     SourceCount,
     #[error("manifest has no startup chunks")]
     EmptyStartup,
+    #[error("transfer cancelled")]
+    Cancelled,
 }
 
 fn check_descriptor(chunk: &Chunk) -> Result<(), DeliveryError> {
