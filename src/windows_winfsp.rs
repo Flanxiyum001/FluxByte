@@ -8,6 +8,7 @@ use winfsp_wrs::{self as w,FileSystemInterface,FileInfo,FileAttributes,FileAcces
 
 fn status(e:VfsError)->NTSTATUS{
     match e{
+        VfsError::Revoked=>w::STATUS_ACCESS_DENIED,
         VfsError::NotFound=>w::STATUS_OBJECT_NAME_NOT_FOUND,
         VfsError::NotDirectory=>w::STATUS_NOT_A_DIRECTORY,
         VfsError::NotFile=>w::STATUS_FILE_IS_A_DIRECTORY,
@@ -77,6 +78,7 @@ impl FileSystemInterface for Adapter{
     const READ_DIRECTORY_DEFINED:bool=true;
 
     fn get_volume_info(&self)->Result<VolumeInfo,NTSTATUS>{
+        self.lock()?.check_access().map_err(status)?;
         VolumeInfo::new(self.ns.total_bytes(),0,w::u16str!("FluxByte"))
             .map_err(|_|w::STATUS_INVALID_PARAMETER)
     }
@@ -152,6 +154,7 @@ pub fn mount(vfs:Vfs,drive:&str,sid:&str)->Result<(),Box<dyn std::error::Error>>
         .set_named_streams(false).set_reparse_point(false).set_hard_links(false)
         .set_allow_open_in_kernel_mode(false).set_sector_size(4096)
         .set_sectors_per_allocation_unit(1).set_max_component_length(128);
+    params.volume_params.set_file_info_timeout(0);
     params.volume_params.set_file_system_name(w::u16cstr!("FluxByte")).map_err(|_|"invalid filesystem name")?;
     let mountpoint=U16CString::from_str(&drive)?;
     w::init()?;
