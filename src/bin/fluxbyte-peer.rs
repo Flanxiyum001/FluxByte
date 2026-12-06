@@ -13,7 +13,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-const USAGE: &str = "fluxbyte-peer serve --authorized-content MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE BIND CERT_PEM KEY_PEM TOKEN_FILE UPLOAD_BYTES MAX_CONNECTIONS [--discover PREFIX | --overlay RECIPIENT_IP | --direct-wan RECIPIENT_IP]\nfluxbyte-peer discover LOCAL_IPV4 PREFIX\nfluxbyte-peer fetch startup|all MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES [--overlay | --direct-wan] [--workers N] [--peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE | --overlay-peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE]... [HTTPS_ORIGIN ...]";
+const USAGE: &str = "fluxbyte-peer serve --authorized-content MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE BIND CERT_PEM KEY_PEM TOKEN_FILE UPLOAD_BYTES MAX_CONNECTIONS [--discover PREFIX | --overlay RECIPIENT_IP | --direct-wan RECIPIENT_IP]\nfluxbyte-peer discover LOCAL_IPV4 PREFIX\nfluxbyte-peer fetch startup|all MANIFEST SIG_HEX PUBKEY_HEX PACKAGE MIN_VERSION CACHE PEER_ADDR SERVER_NAME TRUST_PEM TOKEN_FILE MAX_MISSING_BYTES [--overlay | --direct-wan] [--workers N] [--adaptive] [--peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE | --overlay-peer ADDR SERVER_NAME TRUST_PEM TOKEN_FILE]... [HTTPS_ORIGIN ...]";
 
 fn decode<const N: usize>(s: &str) -> Result<[u8; N], io::Error> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid hex");
@@ -130,9 +130,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut sources:Vec<Source>=vec![Box::new(primary)];
         let mut workers = DEFAULT_WORKERS;
         let mut explicit_workers = false;
+        let mut adaptive=false;
         let mut i = if overlay || direct { 14 } else { 13 };
         while i < a.len() {
-            if a[i] == "--workers" {
+            if a[i]=="--adaptive" {
+                if adaptive{return Err("duplicate --adaptive".into());}
+                adaptive=true;i+=1;
+            } else if a[i] == "--workers" {
                 if explicit_workers { return Err("duplicate --workers".into()); }
                 workers = a.get(i+1).ok_or("missing worker count")?.parse()?;
                 explicit_workers = true;
@@ -151,6 +155,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let mut pool = SourcePool::new(sources, workers)?;
+        if adaptive{pool=pool.with_adaptive_window();}
         let live = approval.live_guard(&m);
         let result = pool.deliver_observed(&m, &cache, selection, a[12].parse()?, &|| live.stopped(), |_| {});
         live.check_now()?;
