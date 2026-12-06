@@ -63,7 +63,7 @@ function App() {
   useEffect(()=>{
     if(page!=="Settings"||!online)return;
     let active=true;
-    void invoke<RateSettings>("rate_get").then(s=>{if(active){setRate(s);setRateInput(String(s.selected_kib??Math.min(2048,s.operator_limit_kib??2048)));setRateError("");}}).catch(e=>{if(active){setRate(null);setRateError(String(e));}});
+    void invoke<RateSettings>("rate_get").then(s=>{if(active){setRate(s);setRateInput(String(s.effective_kib??Math.min(2048,s.operator_limit_kib??2048)));setRateError("");}}).catch(e=>{if(active){setRate(null);setRateError(String(e));}});
     return()=>{active=false;};
   },[page,online]);
   async function saveRate(rateKib:number|null){
@@ -135,9 +135,10 @@ function App() {
   const rateValid=/^[0-9]+$/.test(rateInput)&&Number.isSafeInteger(rateValue)&&rateValue>=256&&rateValue<=(rate?.operator_limit_kib??1048576);
   const ratePanel=<section className="card" aria-label="Download rate settings">
     <span className="eyebrow">DOWNLOAD PREFERENCES</span><h2>Download bandwidth</h2>
-    <p>Limit verified-content download payload for the next authorized transfer. This preference lasts until you close the app. It does not limit total network traffic or the offline demo.</p>
+    <p>Limit verified-content download payload for the next authorized transfer. This preference is saved across restarts. It does not limit total network traffic or the offline demo.</p>
     {rateError&&<p role="alert">{rateError}</p>}
     {rate&&<><dl><dt>Operator ceiling</dt><dd>{rate.operator_limit_kib===null?"Not configured":rate.operator_limit_kib+" KiB/s"}</dd><dt>Effective next-transfer limit</dt><dd role="status" aria-label={rate.effective_kib===null?"Download rate unrestricted":"Download rate "+rate.effective_kib+" KiB/s"}>{rate.effective_kib===null?"Unrestricted":rate.effective_kib+" KiB/s"}</dd></dl>
+      {rate.selected_kib!==null&&rate.operator_limit_kib!==null&&rate.selected_kib>rate.operator_limit_kib&&<p className="muted">Saved preference: {rate.selected_kib} KiB/s. The current operator ceiling takes precedence.</p>}
       <label htmlFor="download-rate">Download limit (KiB/s)</label>
       <div className="actions rate-controls"><input id="download-rate" aria-label="Download limit (KiB/s)" type="number" min={256} max={rate.operator_limit_kib??1048576} step={1} value={rateInput} onChange={e=>setRateInput(e.target.value)} disabled={!online||busy||rateBusy}/>
       <button disabled={!online||busy||rateBusy||!rateValid} onClick={()=>void saveRate(rateValue)}>Apply download limit</button>
