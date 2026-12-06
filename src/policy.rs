@@ -4,6 +4,8 @@
 mod registry;
 mod directory;
 mod directory_publisher;
+mod directory_service;
+pub use directory_service::{serve_directory,DirectoryServiceConfig};
 pub use directory_publisher::publish_directory;
 pub use directory::DiscoveredPeer;
 mod live;
