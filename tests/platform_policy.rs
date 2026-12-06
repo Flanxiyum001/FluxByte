@@ -91,6 +91,55 @@ fn external_cli_denies_unapproved_content_and_allows_exact_offline_fixture() {
     assert!(String::from_utf8_lossy(&rollback.stderr).contains("rollback"));
     publish(3,vec![grant]);
     assert!(run(true,&[]).status.success());
+    let lease=fluxbyte::policy::CacheSession::acquire(&cache).unwrap();
+    let busy=run(true,&[]);
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("cache is already in use"));
+    drop(lease);
+    assert!(run(true,&[]).status.success());
+    let child=Command::new(std::env::current_exe().unwrap())
+        .args(["--exact","live_registry_child","--ignored","--nocapture"])
+        .env("FLUXBYTE_APPROVAL",&policy).env("FLUXBYTE_REGISTRY",&registry)
+        .env("FLUXBYTE_REGISTRY_SIGNATURE",&registry_sig).env("FLUXBYTE_AUTHORITY_KEY",&authority)
+        .env("FLUXBYTE_POLICY_STATE",&state).env("FLUXBYTE_TEST_MANIFEST",&manifest)
+        .env("FLUXBYTE_TEST_CACHE",&cache).output().unwrap();
+    assert!(child.status.success(),"{}",String::from_utf8_lossy(&child.stdout));
+    assert!(String::from_utf8_lossy(&child.stdout).contains("live_registry_child ... ok"));
+    assert!(run(true,&[]).status.success());
     fs::write(cache.join("appmanifest_123.acf"),b"not a FluxByte chunk").unwrap();
     assert!(!run(true,&[]).status.success());
+}
+
+#[test]
+#[ignore = "invoked in isolated child process by the integration test"]
+fn live_registry_child() {
+    use fluxbyte::{VerifiedManifest,policy::Approval};
+    let path=|name:&str| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+    let bytes=fs::read(path("FLUXBYTE_TEST_MANIFEST")).unwrap();
+    let key=SigningKey::from_bytes(&[19;32]);
+    let mut signed=b"fluxbyte-manifest-v1\0".to_vec();signed.extend_from_slice(&bytes);
+    let manifest=VerifiedManifest::verify(&bytes,&key.sign(&signed),&key.verifying_key(),"independent-test",1).unwrap();
+    let approval=Approval::load().unwrap();
+    approval.authorize(&manifest,&bytes,&key.verifying_key(),"fetch",&path("FLUXBYTE_TEST_CACHE"),0).unwrap();
+    let live=approval.live_guard(&manifest);
+    assert!(live.check_now().is_ok());
+    let grant=blake3::hash(&fs::read(path("FLUXBYTE_APPROVAL")).unwrap()).to_hex().to_string();
+    let authority=SigningKey::from_bytes(&[23;32]);
+    let publish=|sequence:u64, grants:Vec<String>| {
+        let now=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let bytes=serde_json::to_vec(&serde_json::json!({"schema":1,"sequence":sequence,
+            "issued_unix":now,"expires_unix":now+3600,"approval_digests":grants})).unwrap();
+        let mut msg=b"fluxbyte-approval-registry-v1\0".to_vec();msg.extend_from_slice(&bytes);
+        fs::write(path("FLUXBYTE_REGISTRY"),&bytes).unwrap();
+        fs::write(path("FLUXBYTE_REGISTRY_SIGNATURE"),authority.sign(&msg).to_bytes()).unwrap();
+    };
+    publish(4,vec![]);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    assert!(live.stopped());
+    publish(5,vec![grant]);
+    // An already denied session must never resume on a later grant.
+    assert!(live.stopped());
+    assert!(live.check_now().is_err());
+    // A new operation can explicitly authorize the newly granted content.
+    approval.authorize(&manifest,&bytes,&key.verifying_key(),"fetch",&path("FLUXBYTE_TEST_CACHE"),0).unwrap();
 }
