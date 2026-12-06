@@ -148,3 +148,37 @@ jobs:
       - run: cargo +stable install cargo-audit --version 0.23.0 --locked
       - run: cargo +stable audit --file Cargo.lock
       - run: cargo +stable tree --locked --all-features
+
+  desktop-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify toolchain availability
+        run: |
+          node --version
+          npm --version
+          rustup update stable
+      - name: Resolve frontend dependencies without install scripts
+        working-directory: desktop-app
+        run: npm install --ignore-scripts
+      - name: Audit frontend dependencies
+        working-directory: desktop-app
+        run: npm audit --audit-level=low
+      - name: Typecheck and build local web assets
+        working-directory: desktop-app
+        run: npm run build
+      - name: Generate native app icon
+        working-directory: desktop-app
+        run: python make_icon.py
+      - name: Test native desktop backend
+        run: cargo +stable test --manifest-path desktop-app/src-tauri/Cargo.toml
+      - name: Compile native Windows desktop executable
+        working-directory: desktop-app
+        run: npm run tauri -- build --no-bundle
+      - name: Audit desktop Rust dependency graph
+        run: |
+          cargo +stable install cargo-audit --version 0.23.0 --locked
+          cargo +stable audit --file desktop-app/src-tauri/Cargo.lock
