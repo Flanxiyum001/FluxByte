@@ -21,6 +21,20 @@ impl CacheSession {
             .map_err(|e| if e.kind()==std::io::ErrorKind::AlreadyExists {PolicyError::CacheBusy} else {e.into()})?;
         Ok(Self{lock})
     }
+    pub(super) fn check_quota(&self, cache:&Path, reserve:u64, max:u64)->Result<(),PolicyError> {
+        let mut total=reserve;
+        if total>max {return Err(PolicyError::CacheQuota);}
+        for (count,entry) in fs::read_dir(cache)?.enumerate() {
+            if count>=crate::MAX_ENTRIES {return Err(PolicyError::Endpoint);}
+            let entry=entry?;
+            if !entry.file_type()?.is_file() || !entry.file_name().to_str().is_some_and(crate::valid_hash) {
+                return Err(PolicyError::Endpoint);
+            }
+            total=total.checked_add(entry.metadata()?.len()).ok_or(PolicyError::CacheQuota)?;
+            if total>max {return Err(PolicyError::CacheQuota);}
+        }
+        Ok(())
+    }
 }
 impl Drop for CacheSession {
     fn drop(&mut self) { let _=fs::remove_file(&self.lock); }
@@ -79,5 +93,17 @@ mod tests {
         drop(one);
         assert!(CacheSession::acquire(&dir).is_ok());
         assert_eq!(fs::read_dir(&dir).unwrap().count(),0);
+    }
+    #[test]
+    fn quota_reserves_existing_and_future_payload() {
+        let tmp=tempfile::tempdir().unwrap();
+        let dir=tmp.path().join("fluxbyte-cache");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(blake3::hash(b"data").to_hex().to_string()),b"data").unwrap();
+        let lease=CacheSession::acquire(&dir).unwrap();
+        assert!(lease.check_quota(&dir,4,8).is_ok());
+        assert!(matches!(lease.check_quota(&dir,5,8),Err(PolicyError::CacheQuota)));
+        assert!(matches!(lease.check_quota(&dir,0,3),Err(PolicyError::CacheQuota)));
+        assert!(matches!(lease.check_quota(&dir,u64::MAX,u64::MAX),Err(PolicyError::CacheQuota)));
     }
 }
