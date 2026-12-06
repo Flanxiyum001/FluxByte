@@ -50,10 +50,30 @@ pub struct Approval {
     origins: Vec<String>,
     peer_endpoints: Vec<String>,
     redistribution_authorized: bool,
+    #[serde(default)]
+    direct_wan: Option<DirectWanGrant>,
     index_hash: Option<String>,
     mount_target: Option<String>,
 }
 
+/// Optional signed-registry-bound pairing. No wildcard, DNS discovery or
+/// shared global credential. Both operators must independently provision it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectWanGrant {
+    server: std::net::SocketAddr,
+    recipient: std::net::IpAddr,
+    server_cert_blake3: String,
+    token_blake3: String,
+}
+/// Opaque pairing issued only after the signed local approval matches.
+pub struct DirectWanPermit {
+    pub(crate) server: std::net::SocketAddr,
+    pub(crate) recipient: std::net::IpAddr,
+    pub(crate) server_cert_blake3: String,
+    pub(crate) token_blake3: String,
+    pub(crate) serving: bool,
+}
 fn denied() -> PolicyError { PolicyError::Denied }
 fn protected_component(path: &Path) -> bool {
     path.components().any(|c| {
@@ -165,6 +185,34 @@ impl Approval {
     pub fn peer(&self, endpoint: &str) -> Result<(), PolicyError> {
         if self.peer_endpoints.iter().any(|v| v == endpoint) { Ok(()) } else { Err(PolicyError::Endpoint) }
     }
+    /// Issue an exact pairing only after the full signed grant is authorized.
+    /// Direct WAN is disabled for every existing approval without this field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct_wan(&self,manifest:&VerifiedManifest,bytes:&[u8],key:&VerifyingKey,
+        cache:&Path,budget:u64,server:std::net::SocketAddr,recipient:Option<std::net::IpAddr>,
+        cert:&[u8],token:&[u8;32],serving:bool)->Result<DirectWanPermit,PolicyError>{
+        let permit=self.direct_wan_pairing(server,recipient,cert,token,serving)?;
+        self.authorize(manifest,bytes,key,if serving{"peer-serve"}else{"peer-fetch"},cache,budget)?;
+        Ok(permit)
+    }
+    fn direct_wan_pairing(&self,server:std::net::SocketAddr,recipient:Option<std::net::IpAddr>,
+        cert:&[u8],token:&[u8;32],serving:bool)->Result<DirectWanPermit,PolicyError>{
+        let g=self.direct_wan.as_ref().ok_or_else(denied)?;
+        let op=if serving {"peer-serve"}else{"peer-fetch"};
+        if self.operation!=op || self.distribution!="independent" || !self.redistribution_authorized
+            || g.server!=server || server.port()==0 || !crate::peer::direct_wan_ip(server.ip())
+            || !crate::peer::direct_wan_ip(g.recipient) || g.recipient==server.ip()
+            || (serving && recipient!=Some(g.recipient)) || (!serving && recipient.is_some())
+            || !self.peer_endpoints.iter().any(|p|p==&server.to_string())
+            || !self.peer_endpoints.iter().any(|p|p==&g.recipient.to_string())
+            || g.server_cert_blake3!=blake3::hash(cert).to_hex().as_str()
+            || g.token_blake3!=blake3::hash(token).to_hex().as_str()
+            || token.iter().all(|&v|v==0) {
+            return Err(denied());
+        }
+        Ok(DirectWanPermit{server,recipient:g.recipient,server_cert_blake3:g.server_cert_blake3.clone(),
+            token_blake3:g.token_blake3.clone(),serving})
+    }
     pub fn mount(&self, index: &str, target: &str, windows: bool) -> Result<(), PolicyError> {
         if self.index_hash.as_deref() != Some(index) || !valid_hash(index) {
             return Err(PolicyError::Endpoint);
@@ -202,7 +250,7 @@ mod tests {
             publisher_key_blake3:blake3::hash(&vk.to_bytes()).to_hex().to_string(),
             expires_unix:200,operation:"fetch".into(),max_bytes:4,max_cache_bytes:8,cache_dir:"".into(),
             origins:vec!["https://example.invalid/chunks".into()],peer_endpoints:vec![],
-            redistribution_authorized:false,index_hash:None,mount_target:None };
+            redistribution_authorized:false,direct_wan:None,index_hash:None,mount_target:None };
         assert!(p.check(&m,&bytes,&vk,"fetch",4,100).is_ok());
         assert!(p.check(&m,&bytes,&vk,"fetch",5,100).is_err());
         assert!(p.check(&m,&bytes,&vk,"fetch",4,200).is_err());
@@ -215,7 +263,19 @@ mod tests {
         assert!(p.check(&m,&bytes,&vk,"peer-serve",4,100).is_err());
         p.redistribution_authorized = true;
         assert!(p.check(&m,&bytes,&vk,"peer-serve",4,100).is_ok());
+        let server="45.33.32.1:7443".parse().unwrap();
+        let recipient="46.33.32.1".parse().unwrap();
+        let token=[7;32];let cert=b"fixture";
+        assert!(p.direct_wan_pairing(server,Some(recipient),cert,&token,true).is_err());
+        p.peer_endpoints=vec!["45.33.32.1:7443".into(),"46.33.32.1".into()];
+        p.direct_wan=Some(DirectWanGrant{server,recipient,server_cert_blake3:blake3::hash(cert).to_hex().to_string(),token_blake3:blake3::hash(&token).to_hex().to_string()});
+        assert!(p.direct_wan_pairing(server,Some(recipient),cert,&token,true).is_ok());
+        assert!(p.direct_wan_pairing(server,Some(recipient),b"wrong",&token,true).is_err());
+        assert!(p.direct_wan_pairing(server,Some(recipient),cert,&[8;32],true).is_err());
+        assert!(p.direct_wan_pairing(server,Some("46.33.32.2".parse().unwrap()),cert,&token,true).is_err());
+        assert!(p.direct_wan_pairing(server,None,cert,&token,false).is_err());
         p.distribution = "steam".into();
+        assert!(p.direct_wan_pairing(server,Some(recipient),cert,&token,true).is_err());
         assert!(p.check(&m,&bytes,&vk,"peer-serve",4,100).is_err());
     }
     #[test]

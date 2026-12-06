@@ -1,7 +1,8 @@
-//! Explicit, private-network peer transfers. No discovery or public sharing.
+//! Explicit paired peer transfers. No public swarm or automatic WAN discovery.
 //! TLS authenticates the server; a random, out-of-band shared secret authorizes
 //! one recipient. The publisher manifest is independently verified on both ends.
 use crate::delivery::{Cache, ChunkSource, DeliveryError};
+use crate::policy::DirectWanPermit;
 use crate::{valid_hash, verify_chunk, Chunk, VerifiedManifest, MAX_CHUNK};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
@@ -38,6 +39,18 @@ pub fn overlay_ip(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v) if v.octets()[0] == 100 && (64..=127).contains(&v.octets()[1]))
 }
 
+/// Deliberately conservative public IPv4-only direct pairing. No broadcast,
+/// private, link-local, multicast, reserved or common special-use networks.
+pub fn direct_wan_ip(ip:IpAddr)->bool {
+    let IpAddr::V4(v)=ip else{return false;};
+    let [a,b,c,_]=v.octets();
+    if a==0 || a==10 || a==127 || a>=224 || (a==100 && (64..=127).contains(&b))
+        || (a==169 && b==254) || (a==172 && (16..=31).contains(&b))
+        || (a==192 && (b==0 || b==168 || (b==88 && c==99)))
+        || (a==198 && (b==18 || b==19 || (b==51 && c==100)))
+        || (a==203 && b==0 && c==113) {return false;}
+    true
+}
 fn endpoint_ok(addr: SocketAddr) -> bool {
     private_ip(addr.ip()) && addr.port() != 0
 }
@@ -94,6 +107,7 @@ pub struct PeerSource {
     name: ServerName<'static>,
     config: Arc<ClientConfig>,
     token: ShareToken,
+    expected_leaf:Option<String>,
 }
 impl PeerSource {
     /// Only explicit IPv4 private/loopback addresses. The dedicated trust
@@ -109,9 +123,21 @@ impl PeerSource {
         if !overlay_ip(addr.ip()) || addr.port() == 0 { return Err(DeliveryError::Peer); }
         Self::paired(addr, name, root, token)
     }
+    /// Public transport only with an exact authority-approved endpoint and
+    /// certificate/token pairing; no DNS endpoint discovery.
+    pub fn new_direct(permit:&DirectWanPermit,name:&str,root:CertificateDer<'static>,token:ShareToken)->Result<Self,DeliveryError>{
+        if permit.serving || !direct_wan_ip(permit.server.ip()) || permit.server.port()==0
+            || permit.server_cert_blake3!=blake3::hash(root.as_ref()).to_hex().as_str()
+            || permit.token_blake3!=blake3::hash(token.0.as_ref()).to_hex().as_str(){
+            return Err(DeliveryError::Peer);
+        }
+        let mut source=Self::paired(permit.server,name,root,token)?;
+        source.expected_leaf=Some(permit.server_cert_blake3.clone());
+        Ok(source)
+    }
     fn paired(addr: SocketAddr, name: &str, root: CertificateDer<'static>, token: ShareToken) -> Result<Self, DeliveryError> {
         let name = ServerName::try_from(name.to_owned()).map_err(|_| DeliveryError::Peer)?;
-        Ok(Self { addr, name, config: client_config(root)?, token })
+        Ok(Self { addr, name, config: client_config(root)?, token,expected_leaf:None })
     }
 }
 impl ChunkSource for PeerSource {
@@ -128,6 +154,10 @@ impl ChunkSource for PeerSource {
             stream.conn.complete_io(&mut stream.sock)?;
         }
         if stream.conn.alpn_protocol() != Some(ALPN) { return Err(DeliveryError::Peer); }
+        if let Some(expected)=self.expected_leaf.as_deref(){
+            let leaf=stream.conn.peer_certificates().and_then(|chain|chain.first()).ok_or(DeliveryError::Peer)?;
+            if blake3::hash(leaf.as_ref()).to_hex().as_str()!=expected{return Err(DeliveryError::Peer);}
+        }
         stream.write_all(MAGIC)?;
         stream.write_all(self.token.0.as_ref())?;
         stream.write_all(chunk.hash.as_bytes())?;
@@ -151,6 +181,8 @@ pub struct PeerServer {
     allowed: HashMap<String, Chunk>,
     cache: Cache,
     remaining_bytes: u64,
+    certificate_blake3:String,
+    certificate_count:usize,
 }
 
 impl PeerServer {
@@ -159,6 +191,8 @@ impl PeerServer {
         key: PrivateKeyDer<'static>, token: ShareToken, upload_budget: u64,
     ) -> Result<Self, DeliveryError> {
         if upload_budget == 0 || certs.is_empty() { return Err(DeliveryError::Peer); }
+        let certificate_blake3=blake3::hash(certs[0].as_ref()).to_hex().to_string();
+        let certificate_count=certs.len();
         let mut config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13]).map_err(|_| DeliveryError::Peer)?
             .with_no_client_auth()
@@ -167,7 +201,7 @@ impl PeerServer {
         config.max_early_data_size = 0;
         config.send_tls13_tickets = 0;
         let allowed = manifest.plan().into_iter().map(|c| (c.hash.clone(), c.clone())).collect();
-        Ok(Self { config: Arc::new(config), token, allowed, cache, remaining_bytes: upload_budget })
+        Ok(Self { config: Arc::new(config), token, allowed, cache, remaining_bytes: upload_budget,certificate_blake3,certificate_count })
     }
 
     pub fn remaining_bytes(&self) -> u64 { self.remaining_bytes }
@@ -235,6 +269,20 @@ impl PeerServer {
         if !overlay_ip(local)||!overlay_ip(recipient)||local==recipient||!(1..=MAX_CONNECTIONS).contains(&max_connections){return Err(DeliveryError::Peer);}
         self.serve_bounded(listener,max_connections,Some(recipient),stop)
     }
+    /// Direct public IPv4 mode: a single exact remote IP, one leaf
+    /// certificate, one separately exchanged token and a bounded allowance.
+    /// No wildcard binding, port mapping or public advertisements.
+    pub fn serve_direct_observed(&mut self,listener:TcpListener,permit:&DirectWanPermit,
+        max_connections:u32,stop:&dyn Fn()->bool)->Result<(),DeliveryError>{
+        if !permit.serving || listener.local_addr()?!=permit.server
+            || !direct_wan_ip(permit.server.ip()) || !direct_wan_ip(permit.recipient)
+            || permit.server.ip()==permit.recipient || !(1..=256).contains(&max_connections)
+            || self.certificate_count!=1 || self.certificate_blake3!=permit.server_cert_blake3
+            || permit.token_blake3!=blake3::hash(self.token.0.as_ref()).to_hex().as_str(){
+            return Err(DeliveryError::Peer);
+        }
+        self.serve_bounded(listener,max_connections,Some(permit.recipient),stop)
+    }
     fn serve_bounded(&mut self, listener: TcpListener, max_connections: u32, recipient: Option<IpAddr>,stop:&dyn Fn()->bool) -> Result<(), DeliveryError> {
         listener.set_nonblocking(true)?;
         for _ in 0..max_connections {
@@ -299,6 +347,27 @@ mod tests {
     }
 
     #[test]
+    fn direct_wan_address_policy_rejects_nonpublic_and_special_use(){
+        for ip in ["0.0.0.0","10.0.0.1","127.0.0.1","100.64.0.1","169.254.1.1","172.16.0.1",
+            "192.168.1.1","192.0.2.1","192.88.99.1","198.18.0.1","198.51.100.1","203.0.113.1","224.0.0.1",
+            "255.255.255.255","::1","::ffff:45.33.32.1"]{
+            assert!(!direct_wan_ip(ip.parse().unwrap()),"{ip}");
+        }
+        assert!(direct_wan_ip("45.33.32.1".parse().unwrap()));
+    }
+    #[test]
+    fn direct_source_requires_matching_permit_certificate_and_token(){
+        let generated=rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let root=generated.cert.der().clone();
+        let mut permit=DirectWanPermit{server:"45.33.32.1:7443".parse().unwrap(),
+            recipient:"46.33.32.1".parse().unwrap(),server_cert_blake3:blake3::hash(root.as_ref()).to_hex().to_string(),
+            token_blake3:blake3::hash(&[7;32]).to_hex().to_string(),serving:false};
+        assert!(PeerSource::new_direct(&permit,"localhost",root.clone(),token(7)).is_ok());
+        assert!(PeerSource::new_direct(&permit,"localhost",root.clone(),token(8)).is_err());
+        permit.serving=true;
+        assert!(PeerSource::new_direct(&permit,"localhost",root,token(7)).is_err());
+    }
+    #[test]
     fn observed_server_stops_even_without_connections() {
         use std::sync::atomic::{AtomicBool,Ordering};
         let tmp=tempfile::tempdir().unwrap();
@@ -313,6 +382,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         stopped.store(true,Ordering::Release);
         assert!(matches!(worker.join().unwrap(),Err(DeliveryError::Cancelled)));
+    }
+    #[test]
+    fn direct_leaf_pin_is_checked_before_token_is_sent(){
+        let (mut source,root,_,worker)=fixture(4,1);
+        source.expected_leaf=Some(blake3::hash(root.as_ref()).to_hex().to_string());
+        assert_eq!(source.fetch(&chunk(b"boot")).unwrap(),b"boot");
+        assert_eq!(worker.join().unwrap(),0);
+        let (mut source,_,_,worker)=fixture(4,1);
+        source.expected_leaf=Some("0".repeat(64));
+        assert!(source.fetch(&chunk(b"boot")).is_err());
+        assert_eq!(worker.join().unwrap(),4);
     }
     #[test]
     fn loopback_tls_transfer_and_cache() {
