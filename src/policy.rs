@@ -50,10 +50,30 @@ pub struct Approval {
     origins: Vec<String>,
     peer_endpoints: Vec<String>,
     redistribution_authorized: bool,
+    #[serde(default)]
+    direct_wan: Option<DirectWanGrant>,
     index_hash: Option<String>,
     mount_target: Option<String>,
 }
 
+/// Optional signed-registry-bound pairing. No wildcard, DNS discovery or
+/// shared global credential. Both operators must independently provision it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectWanGrant {
+    server: std::net::SocketAddr,
+    recipient: std::net::IpAddr,
+    server_cert_blake3: String,
+    token_blake3: String,
+}
+/// Opaque pairing issued only after the signed local approval matches.
+pub struct DirectWanPermit {
+    pub(crate) server: std::net::SocketAddr,
+    pub(crate) recipient: std::net::IpAddr,
+    pub(crate) server_cert_blake3: String,
+    pub(crate) token_blake3: String,
+    pub(crate) serving: bool,
+}
 fn denied() -> PolicyError { PolicyError::Denied }
 fn protected_component(path: &Path) -> bool {
     path.components().any(|c| {
@@ -164,6 +184,26 @@ impl Approval {
     }
     pub fn peer(&self, endpoint: &str) -> Result<(), PolicyError> {
         if self.peer_endpoints.iter().any(|v| v == endpoint) { Ok(()) } else { Err(PolicyError::Endpoint) }
+    }
+    /// The approval's exact bytes must already have passed authorize().
+    /// Direct WAN is disabled for every existing approval without this field.
+    pub fn direct_wan(&self,server:std::net::SocketAddr,recipient:Option<std::net::IpAddr>,
+        cert:&[u8],token:&[u8;32],serving:bool)->Result<DirectWanPermit,PolicyError>{
+        let g=self.direct_wan.as_ref().ok_or_else(denied)?;
+        let op=if serving {"peer-serve"}else{"peer-fetch"};
+        if self.operation!=op || self.distribution!="independent" || !self.redistribution_authorized
+            || g.server!=server || server.port()==0 || !crate::peer::direct_wan_ip(server.ip())
+            || !crate::peer::direct_wan_ip(g.recipient) || g.recipient==server.ip()
+            || (serving && recipient!=Some(g.recipient)) || (!serving && recipient.is_some())
+            || !self.peer_endpoints.iter().any(|p|p==&server.to_string())
+            || !self.peer_endpoints.iter().any(|p|p==&g.recipient.to_string())
+            || g.server_cert_blake3!=blake3::hash(cert).to_hex().as_str()
+            || g.token_blake3!=blake3::hash(token).to_hex().as_str()
+            || token.iter().all(|&v|v==0) {
+            return Err(denied());
+        }
+        Ok(DirectWanPermit{server,recipient:g.recipient,server_cert_blake3:g.server_cert_blake3.clone(),
+            token_blake3:g.token_blake3.clone(),serving})
     }
     pub fn mount(&self, index: &str, target: &str, windows: bool) -> Result<(), PolicyError> {
         if self.index_hash.as_deref() != Some(index) || !valid_hash(index) {
