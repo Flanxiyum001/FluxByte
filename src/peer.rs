@@ -3,6 +3,7 @@
 //! one recipient. The publisher manifest is independently verified on both ends.
 use crate::delivery::{Cache, ChunkSource, DeliveryError};
 use crate::policy::DirectWanPermit;
+use crate::bandwidth::{PayloadRate,PacedReader};
 use crate::{valid_hash, verify_chunk, Chunk, VerifiedManifest, MAX_CHUNK};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
@@ -140,8 +141,9 @@ impl PeerSource {
         Ok(Self { addr, name, config: client_config(root)?, token,expected_leaf:None })
     }
 }
-impl ChunkSource for PeerSource {
-    fn fetch(&self, chunk: &Chunk) -> Result<Vec<u8>, DeliveryError> {
+impl PeerSource {
+    fn fetch_inner(&self,chunk:&Chunk,rate:Option<&PayloadRate>,stop:&dyn Fn()->bool)->Result<Vec<u8>,DeliveryError>{
+        if stop(){return Err(DeliveryError::Cancelled);}
         if !valid_hash(&chunk.hash) || chunk.size == 0 || chunk.size as usize > MAX_CHUNK {
             return Err(DeliveryError::Peer);
         }
@@ -166,10 +168,15 @@ impl ChunkSource for PeerSource {
         stream.read_exact(&mut length)?;
         if u32::from_be_bytes(length) != chunk.size { return Err(DeliveryError::Peer); }
         let mut data = vec![0; chunk.size as usize];
-        stream.read_exact(&mut data)?;
+        if let Some(rate)=rate{PacedReader::new(&mut stream,rate,stop).read_exact(&mut data)?;}
+        else{stream.read_exact(&mut data)?;}
         verify_chunk(chunk, &data)?;
         Ok(data)
     }
+}
+impl ChunkSource for PeerSource {
+    fn fetch(&self,chunk:&Chunk)->Result<Vec<u8>,DeliveryError>{self.fetch_inner(chunk,None,&||false)}
+    fn fetch_paced(&self,chunk:&Chunk,rate:&PayloadRate,stop:&dyn Fn()->bool)->Result<Vec<u8>,DeliveryError>{self.fetch_inner(chunk,Some(rate),stop)}
 }
 
 /// Explicit sharing session. No scan of the host or arbitrary path requests.
