@@ -3,7 +3,7 @@
 //! an entitlement token, or proof of publisher permission.
 mod registry;
 mod live;
-pub use live::{CacheSession, LiveApproval};
+pub use live::{CacheSession, LiveApproval, SessionCheck};
 use crate::{valid_hash, VerifiedManifest};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::Deserialize;
