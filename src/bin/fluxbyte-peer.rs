@@ -91,11 +91,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else { None };
         println!("Opt-in private peer session listening on {addr}; Ctrl-C to stop.");
         if advertisement.is_some() { println!("LAN discovery enabled; endpoint hints are unauthenticated."); }
+        let live=approval.live_guard(&m);
         let result = match recipient {
-            Some(ip) => server.serve_overlay(listener, max_connections, ip),
-            None => server.serve(listener, max_connections),
+            Some(ip) => server.serve_overlay_observed(listener, max_connections, ip,&||live.stopped()),
+            None => server.serve_observed(listener, max_connections,&||live.stopped()),
         };
         drop(advertisement);
+        live.check_now()?;
         result?;
         println!("Session ended; {} payload bytes of allowance unused.", server.remaining_bytes());
     } else if a[0] == "fetch" && a.len() <= 90 {
