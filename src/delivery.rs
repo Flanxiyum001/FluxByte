@@ -74,7 +74,7 @@ pub struct HttpsSource {
 
 // Defense in depth for well-known platform infrastructure. This is not
 // an exhaustive domain inventory or proof of authorization for other hosts.
-fn platform_host(host: &str) -> bool {
+pub(crate) fn platform_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     ["steampowered.com", "steamcontent.com", "steamstatic.com", "steamcommunity.com",
      "valvesoftware.com", "epicgames.com", "epicgames.dev", "unrealengine.com",
