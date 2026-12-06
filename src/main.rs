@@ -45,7 +45,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let live = approval.live_guard(&manifest);
     let cache = Cache::open(Path::new(&args[6]))?;
     let sources: Vec<Source> = origins.iter().map(|s| HttpsSource::new(s).map(|o| Box::new(o) as Source)).collect::<Result<_, _>>()?;
-    let mut pool = SourcePool::new(sources, workers)?;
+    let mut pool = SourcePool::new(sources, workers)?.with_operator_payload_rate()?;
     let result = pool.deliver_observed(&manifest, &cache, selection, budget, &|| live.stopped(), |_| {});
     live.check_now()?;
     let result = result?;
