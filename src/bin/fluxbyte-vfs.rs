@@ -4,7 +4,7 @@
 mod linux {
     use ed25519_dalek::{Signature,SigningKey,Signer,VerifyingKey};
     use fluxbyte::{Chunk,Manifest,VerifiedManifest,MAX_MANIFEST};
-    use fluxbyte::policy::Approval;
+    use fluxbyte::policy::{Approval, CacheSession};
     use fluxbyte::delivery::{Cache,ChunkSource,DeliveryError,HttpsSource};
     use fluxbyte::parallel::{Source,DEFAULT_WORKERS};
     use fluxbyte::vfs::{FileEntry,FileIndex,Vfs};
@@ -63,6 +63,7 @@ mod linux {
         let prepare=a.get(10).map(String::as_str)==Some("--prepare-startup");
         let origin_start=if prepare {11} else {10};
         for origin in &a[origin_start..] { approval.origin(origin)?; }
+        let _lease=CacheSession::acquire(Path::new(&a[6]))?;
         let cache=Cache::open(Path::new(&a[6]))?;
         let sources:Vec<Source>=a[origin_start..].iter().map(|s|HttpsSource::new(s).map(|x|Box::new(x) as Source)).collect::<Result<_,_>>()?;
         let mut vfs=Vfs::open(&manifest,cache,sources,&a[7],a[9].parse()?,DEFAULT_WORKERS)?;
