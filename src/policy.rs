@@ -75,7 +75,8 @@ fn canonical_dir(path: &Path) -> Result<std::path::PathBuf, PolicyError> {
 }
 
 impl Approval {
-    /// Load only an explicitly selected local file. No automatic policy downloads.
+    /// Load only an explicitly selected local approval file. The signed registry
+    /// can be separately provisioned for opt-in HTTPS retrieval.
     pub fn load() -> Result<Self, PolicyError> {
         let path = std::env::var_os("FLUXBYTE_APPROVAL").ok_or(PolicyError::Missing)?;
         let path = Path::new(&path);
@@ -119,6 +120,9 @@ impl Approval {
         }
         registry::authorize(&self.approval_digest, &manifest.0.package, manifest.0.version,
             &self.manifest_blake3, now)?;
+        // A bounded remote registry request may cross the approval expiry.
+        let after = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| denied())?.as_secs();
+        if after < now || after >= self.expires_unix { return Err(denied()); }
         Ok(())
     }
 
