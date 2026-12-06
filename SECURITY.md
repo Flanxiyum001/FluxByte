@@ -4,7 +4,7 @@ FluxByte is an experimental prototype, not approved for protected games or produ
 
 ## Platform safety enforcement
 
-External CLI content operations now require an expiring, exact independent-content local approval; unapproved origins, peer endpoints, operation modes, budgets, cache directories and mount targets are rejected. Common gaming infrastructure domains and protected path components are blocked as defense in depth. See [platform policy](docs/platform-safety.md) for scope, known limitations and the future publisher-approval gates. This is not a signed platform entitlement or a sandbox, and does not certify any game integration.
+External CLI content operations now require an expiring, exact independent-content local approval; unapproved origins, peer endpoints, operation modes, budgets, cache directories and mount targets are rejected. Common gaming infrastructure domains and protected path components are blocked as defense in depth. See [platform policy](docs/platform-safety.md) for scope, known limitations and the future publisher-approval gates. A separate signed independent-content registry is required, with 24-hour maximum validity and durable local registry/package rollback checks. Revocations take effect for subsequent operations after a newer registry is observed; active sessions are not interrupted. Local state and authority provisioning must remain trusted. This is not a signed platform entitlement or a sandbox, and does not certify any game integration.
 
 ## Non-negotiable boundaries
 
