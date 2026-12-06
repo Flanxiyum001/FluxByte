@@ -53,3 +53,7 @@ The optional Windows build uses the MIT-licensed winfsp_wrs 0.4.1 wrapper and an
 ## Predictive streaming limitations
 
 Opt-in, session-local transition model; no external AI, persistent history or telemetry. Only known authenticated asset IDs and signed deferred chunks may be prioritized. Bounded model, bounded queue, explicit priority-byte cap and the original session download budget apply. Prediction reorders existing work only, cannot outrank queued demand at a batch boundary, and never relaxes verification or source authorization. Active transfers are not preempted; incorrect predictions can delay useful work or encounter ordinary source failures. No automatic prediction in the OS mount adapters.
+
+## Active transfer authorization and cache leases
+
+External HTTPS and peer-fetch CLI transfers and desktop independent downloads cooperatively recheck local signed registry and approval expiry during transfer. A denied or failed check permanently ends that session. In-flight verified work may finish; peer serving and mounted drives still require manual stop on revocation. All external CLI operations and desktop external transfers hold an exclusive cooperative cache lease. A trusted private parent and Windows ACL provisioning are still required; this does not prevent arbitrary local processes from accessing the cache.
