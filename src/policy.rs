@@ -242,7 +242,7 @@ mod tests {
             publisher_key_blake3:blake3::hash(&vk.to_bytes()).to_hex().to_string(),
             expires_unix:200,operation:"fetch".into(),max_bytes:4,max_cache_bytes:8,cache_dir:"".into(),
             origins:vec!["https://example.invalid/chunks".into()],peer_endpoints:vec![],
-            redistribution_authorized:false,index_hash:None,mount_target:None };
+            redistribution_authorized:false,direct_wan:None,index_hash:None,mount_target:None };
         assert!(p.check(&m,&bytes,&vk,"fetch",4,100).is_ok());
         assert!(p.check(&m,&bytes,&vk,"fetch",5,100).is_err());
         assert!(p.check(&m,&bytes,&vk,"fetch",4,200).is_err());
@@ -255,7 +255,19 @@ mod tests {
         assert!(p.check(&m,&bytes,&vk,"peer-serve",4,100).is_err());
         p.redistribution_authorized = true;
         assert!(p.check(&m,&bytes,&vk,"peer-serve",4,100).is_ok());
+        let server="45.33.32.1:7443".parse().unwrap();
+        let recipient="46.33.32.1".parse().unwrap();
+        let token=[7;32];let cert=b"fixture";
+        assert!(p.direct_wan(server,Some(recipient),cert,&token,true).is_err());
+        p.peer_endpoints=vec!["45.33.32.1:7443".into(),"46.33.32.1".into()];
+        p.direct_wan=Some(DirectWanGrant{server,recipient,server_cert_blake3:blake3::hash(cert).to_hex().to_string(),token_blake3:blake3::hash(&token).to_hex().to_string()});
+        assert!(p.direct_wan(server,Some(recipient),cert,&token,true).is_ok());
+        assert!(p.direct_wan(server,Some(recipient),b"wrong",&token,true).is_err());
+        assert!(p.direct_wan(server,Some(recipient),cert,&[8;32],true).is_err());
+        assert!(p.direct_wan(server,Some("46.33.32.2".parse().unwrap()),cert,&token,true).is_err());
+        assert!(p.direct_wan(server,None,cert,&token,false).is_err());
         p.distribution = "steam".into();
+        assert!(p.direct_wan(server,Some(recipient),cert,&token,true).is_err());
         assert!(p.check(&m,&bytes,&vk,"peer-serve",4,100).is_err());
     }
     #[test]
