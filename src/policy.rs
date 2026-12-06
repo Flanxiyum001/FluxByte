@@ -2,6 +2,8 @@
 //! An approval is a local operator review record, NOT a platform license,
 //! an entitlement token, or proof of publisher permission.
 mod registry;
+mod live;
+pub use live::{CacheSession, LiveApproval};
 use crate::{valid_hash, VerifiedManifest};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::Deserialize;
@@ -22,6 +24,8 @@ pub enum PolicyError {
     Registry,
     #[error("external content denied: authorization or package rollback detected")]
     Rollback,
+    #[error("external cache is already in use; close the other session")]
+    CacheBusy,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -113,6 +117,11 @@ impl Approval {
         registry::authorize(&self.approval_digest, &manifest.0.package, manifest.0.version,
             &self.manifest_blake3, now)?;
         Ok(())
+    }
+
+    /// Recheck the exact grant during an already authorized operation.
+    pub fn live_guard<'a>(&'a self, manifest: &'a VerifiedManifest) -> LiveApproval<'a> {
+        LiveApproval::new(self, manifest)
     }
 
     fn check(&self, manifest: &VerifiedManifest, bytes: &[u8], key: &VerifyingKey,
