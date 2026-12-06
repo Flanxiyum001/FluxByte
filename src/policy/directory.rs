@@ -141,7 +141,7 @@ pub(super) fn discover(approval:&Approval,manifest:&VerifiedManifest,bytes:&[u8]
     approval.authorize(manifest,bytes,publisher,"peer-fetch",cache,budget)?;
     let url=std::env::var("FLUXBYTE_PEER_DIRECTORY_URL").map_err(|_|deny())?;
     let before=registry::now_unix()?;
-    let envelope=registry::fetch(registry::endpoint(&url)?)?;
+    let envelope=registry::fetch_bounded(registry::endpoint(&url)?,MAX_BYTES*4)?;
     let (raw,sig)=parse_envelope(&envelope)?;
     let key=registry::read(&registry::env_path("FLUXBYTE_AUTHORITY_KEY")?,64)?;
     let key=VerifyingKey::from_bytes(&registry::hex::<32>(std::str::from_utf8(&key).map_err(|_|deny())?)?).map_err(|_|deny())?;
