@@ -179,7 +179,7 @@ jobs:
         working-directory: desktop-app
         run: npm run tauri -- build --no-bundle
       - name: Windows desktop GUI smoke test
-        shell: pwsh
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = (Resolve-Path 'desktop-app/src-tauri/target/release/fluxbyte-desktop.exe').Path
