@@ -6,6 +6,7 @@ use fluxbyte::parallel::{Source, SourcePool, DEFAULT_WORKERS};
 use fluxbyte::peer::{PeerServer, PeerSource, ShareToken, overlay_ip};
 use fluxbyte::discovery::{Advertiser, Lan, discover};
 use fluxbyte::{VerifiedManifest, MAX_MANIFEST};
+use fluxbyte::policy::Approval;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::net::TcpListener;
@@ -55,13 +56,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if a.len() < 13 { return Err(USAGE.into()); }
-    let m = VerifiedManifest::verify(&read_limited(&a[2], MAX_MANIFEST)?,
-        &Signature::from_bytes(&decode::<64>(&a[3])?),
-        &VerifyingKey::from_bytes(&decode::<32>(&a[4])?)?, &a[5], a[6].parse()?)?;
+    let operation = match a[0].as_str() { "serve" => "peer-serve", "fetch" => "peer-fetch", _ => return Err(USAGE.into()) };
+    let bytes = read_limited(&a[2], MAX_MANIFEST)?;
+    let publisher_key = VerifyingKey::from_bytes(&decode::<32>(&a[4])?)?;
+    let m = VerifiedManifest::verify(&bytes, &Signature::from_bytes(&decode::<64>(&a[3])?), &publisher_key, &a[5], a[6].parse()?)?;
+    let approval = Approval::load()?;
+    approval.authorize(&m, &bytes, &publisher_key, operation, Path::new(&a[7]), a[12].parse()?)?;
+    approval.peer(&a[8])?;
     let cache = Cache::open(Path::new(&a[7]))?;
     if a[0] == "serve" && a[1] == "--authorized-content" && (a.len() == 14 || (a.len() == 16 && matches!(a[14].as_str(), "--discover" | "--overlay"))) {
         let addr: std::net::SocketAddr = a[8].parse()?;
-        let recipient: Option<std::net::IpAddr> = if a.get(14).map(String::as_str) == Some("--overlay") { Some(a[15].parse()?) } else { None };
+        let recipient: Option<std::net::IpAddr> = if a.get(14).map(String::as_str) == Some("--overlay") { approval.peer(&a[15])?; Some(a[15].parse()?) } else { None };
         let permitted = match recipient {
             Some(ip) => overlay_ip(addr.ip()) && overlay_ip(ip) && ip != addr.ip(),
             None => matches!(addr.ip(), std::net::IpAddr::V4(v) if v.is_private() || v.is_loopback()),
@@ -110,10 +115,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else if matches!(a[i].as_str(), "--peer" | "--overlay-peer") {
                 let args = a.get(i+1..i+5).ok_or("missing peer address/name/trust/token")?;
                 if sources.len() >= 16 { return Err("too many sources".into()); }
+                approval.peer(&args[0])?;
                 sources.push(Box::new(peer_source(args, a[i] == "--overlay-peer")?));
                 i += 5;
             } else {
                 if sources.len() >= 16 { return Err("too many sources".into()); }
+                approval.origin(&a[i])?;
                 sources.push(Box::new(HttpsSource::new(&a[i])?));
                 i += 1;
             }
