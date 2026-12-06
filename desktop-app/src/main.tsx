@@ -8,6 +8,7 @@ type Snapshot = {
   total_bytes: number; startup_bytes: number; stored_bytes: number;
   cache_hit_bytes: number; verified_rate: number; eta_seconds: number | null; message: string;
 };
+type CatalogEntry = {package:string; publisher:string; title:string; distribution:string};
 type QueueEntry = {id:number; mode:"demo"|"independent"; selection:"startup"|"all"; profile_digest:string|null};
 const initial: Snapshot = {phase:"idle",queue_id:null, mode:"", selection:"", verified_bytes:0,
   total_bytes:0, startup_bytes:0, stored_bytes:0, cache_hit_bytes:0, verified_rate:0, eta_seconds:null,
@@ -27,6 +28,8 @@ function App() {
   const [queue,setQueue]=useState<QueueEntry[]>([]);
   const [queueError,setQueueError]=useState("");
   const [queueBusy,setQueueBusy]=useState(false);
+  const [catalog,setCatalog]=useState<CatalogEntry[]>([]);
+  const [catalogError,setCatalogError]=useState("");
   const busy=starting || snapshot.phase==="running" || snapshot.phase==="stopping";
   useEffect(()=>{
     let active=true;
@@ -39,6 +42,10 @@ function App() {
           const entries=await invoke<QueueEntry[]>("queue_list");
           if(active){setQueue(entries);setQueueError("");}
         } catch(e) {if(active)setQueueError(String(e));}
+        try {
+          const entries=await invoke<CatalogEntry[]>("catalog_list");
+          if(active){setCatalog(entries);setCatalogError("");}
+        }catch(e){if(active){setCatalog([]);setCatalogError(String(e));}}
       } catch {
         if(active){setOnline(false);setError("Native FluxByte engine unavailable. No transfers can start.");}
       } finally {
@@ -96,13 +103,14 @@ function App() {
         </div>
       </li>)}</ol>}
   </section>;
+  const catalogPanel=<section className="card" aria-label="Signed publisher catalog"><span className="eyebrow">SIGNED INDEPENDENT CONTENT</span><h2>Publisher catalog</h2><p>Locally provisioned, signed metadata only. Listing is not permission to download or redistribute. A matching trusted profile and current approval are required.</p>{catalogError?<p role="alert">{catalogError}</p>:catalog.length===0?<p className="muted">No verified catalog entries.</p>:<ul>{catalog.map(e=><li key={e.package}><strong>{e.title}</strong> · {e.publisher} ({e.package})</li>)}</ul>}</section>;
   const library=<div className="library">
     <section className="card"><div className="art"><span>01 / LOCAL DEMO</span><b>FLUX<span>BYTE</span></b><small>GENERATED ASSETS · 4 MiB</small></div>
       <h2>Offline streaming demo</h2><p>Explore startup-first delivery with locally generated data. No network or gaming account required.</p>
       <div className="actions"><button disabled={!online||busy} onClick={()=>void start("demo","startup")}>Prepare startup</button><button className="secondary" disabled={!online||busy} onClick={()=>void start("demo","all")}>Get all assets</button></div>
       <div className="actions"><button className="secondary" disabled={!online||queueBusy||!!queueError} onClick={()=>void queueAction("queue_add",{mode:"demo",selection:"startup"})}>Queue demo startup</button><button className="secondary" disabled={!online||queueBusy||!!queueError} onClick={()=>void queueAction("queue_add",{mode:"demo",selection:"all"})}>Queue all demo assets</button></div></section>
     <section className="card"><span className="eyebrow">PUBLISHER CONTENT</span><h2>Independent package</h2>
-      <p>{provisioned?"A local profile is configured. Its signature, authorization and sources will be checked before any transfer.":"No independent package has been provisioned by a trusted operator."}</p>
+      <p>{provisioned?"A local profile and catalog are configured. Their signatures, exact content binding, authorization and sources are checked before transfer.":"A trusted independent package profile and signed catalog are required."}</p>
       <div className="actions"><button disabled={!online||busy||!provisioned} onClick={()=>void start("independent","startup")}>Prepare startup</button><button className="secondary" disabled={!online||busy||!provisioned} onClick={()=>void start("independent","all")}>Get all assets</button></div>
       <div className="actions"><button className="secondary" disabled={!online||queueBusy||!!queueError||!provisioned} onClick={()=>void queueAction("queue_add",{mode:"independent",selection:"startup"})}>Queue independent startup</button><button className="secondary" disabled={!online||queueBusy||!!queueError||!provisioned} onClick={()=>void queueAction("queue_add",{mode:"independent",selection:"all"})}>Queue all independent assets</button></div>
     </section></div>;
@@ -114,7 +122,7 @@ function App() {
     <main><header><div><span className="eyebrow">PROGRESSIVE DELIVERY</span><h1>{page}</h1></div><span className="pill">Experimental build</span></header>
       {error && <p className="error" role="alert">{error} <button className="textbutton" onClick={()=>setError("")}>Dismiss</button></p>}
       {page==="Overview" && <><section className="hero"><span className="eyebrow">START BEFORE THE DOWNLOAD ENDS</span><h2>Less waiting.<br/>More possibilities.</h2><p>Verified startup assets first. Explore progressive delivery without connecting a gaming account.</p><button disabled={!online||busy} onClick={()=>void start("demo","startup")}>Try the offline demo</button></section>{download}</>}
-      {page==="Library" && library}
+      {page==="Library" && <>{catalogPanel}{library}</>}
       {page==="Downloads" && <>{download}{queuePanel}<p className="muted">Stop preserves completed verified chunks. Resume revalidates authorization and reuses those chunks. Rate is verified new payload per second; ETA is approximate. Demo cache lasts for this app session.</p>{library}</>}
       {page==="Security" && <section className="card"><span className="eyebrow">FAIL-CLOSED BY DESIGN</span><h2>Gaming accounts stay out of scope</h2><p>External content requires a verified publisher manifest and signed independent-content approval registry. The Rust engine checks permissions before accessing sources.</p><dl><dt>Commercial launchers and protected titles</dt><dd>Unsupported</dd><dt>Account login or credential collection</dt><dd>Not implemented</dd><dt>Process injection, DRM or anti-cheat interaction</dt><dd>Not implemented</dd><dt>Public peer networking</dt><dd>Disabled in desktop</dd><dt>Active download authorization</dt><dd>Local signed registry rechecked during transfer</dd><dt>Cross-process cache ownership</dt><dd>Exclusive external session lease</dd><dt>Security certification</dt><dd>Not certified</dd></dl></section>}
       {page==="Settings" && <section className="card"><h2>Application settings</h2><dl><dt>Package profile</dt><dd>{provisioned?"Configured; verified on use":"Not configured"}</dd><dt>Offline demo cache</dt><dd>Temporary, isolated per session</dd><dt>External cache</dt><dd>Operator provisioned and policy checked</dd><dt>Automatic updates</dt><dd>Disabled until signed updater is ready</dd><dt>Telemetry</dt><dd>No telemetry implemented</dd></dl><p>No administrator privileges, launcher credentials, driver installation or game launching is required by this desktop app.</p></section>}
