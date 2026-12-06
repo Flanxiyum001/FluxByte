@@ -4,11 +4,12 @@ import { invoke } from "@tauri-apps/api/core";
 import "./style.css";
 
 type Snapshot = {
-  phase: string; mode: string; selection: string; verified_bytes: number;
+  phase: string; queue_id: number | null; mode: string; selection: string; verified_bytes: number;
   total_bytes: number; startup_bytes: number; stored_bytes: number;
   cache_hit_bytes: number; verified_rate: number; eta_seconds: number | null; message: string;
 };
-const initial: Snapshot = {phase:"idle", mode:"", selection:"", verified_bytes:0,
+type QueueEntry = {id:number; mode:"demo"|"independent"; selection:"startup"|"all"; profile_digest:string|null};
+const initial: Snapshot = {phase:"idle",queue_id:null, mode:"", selection:"", verified_bytes:0,
   total_bytes:0, startup_bytes:0, stored_bytes:0, cache_hit_bytes:0, verified_rate:0, eta_seconds:null,
   message:"Choose an independent package to get started."};
 const pages = ["Overview", "Library", "Downloads", "Security", "Settings"] as const;
@@ -23,6 +24,9 @@ function App() {
   const [online,setOnline]=useState(false);
   const [error,setError]=useState("");
   const [starting,setStarting]=useState(false);
+  const [queue,setQueue]=useState<QueueEntry[]>([]);
+  const [queueError,setQueueError]=useState("");
+  const [queueBusy,setQueueBusy]=useState(false);
   const busy=starting || snapshot.phase==="running" || snapshot.phase==="stopping";
   useEffect(()=>{
     let active=true;
@@ -31,6 +35,10 @@ function App() {
       try {
         const [s,p]=await Promise.all([invoke<Snapshot>("status"),invoke<boolean>("provisioned")]);
         if(active){setSnapshot(s);setProvisioned(p);setOnline(true);}
+        try {
+          const entries=await invoke<QueueEntry[]>("queue_list");
+          if(active){setQueue(entries);setQueueError("");}
+        } catch(e) {if(active)setQueueError(String(e));}
       } catch {
         if(active){setOnline(false);setError("Native FluxByte engine unavailable. No transfers can start.");}
       } finally {
@@ -45,6 +53,16 @@ function App() {
     try {await invoke("start",{mode,selection});setSnapshot(await invoke<Snapshot>("status"));}
     catch(e){setError(String(e));}
     finally{setStarting(false);}
+  }
+  async function queueAction(command:"queue_add"|"queue_start"|"queue_remove",args:Record<string,unknown>) {
+    setError("");setQueueBusy(true);
+    if(command==="queue_start"){setStarting(true);setPage("Downloads");}
+    try{
+      await invoke(command,args);
+      setQueue(await invoke<QueueEntry[]>("queue_list"));
+      setSnapshot(await invoke<Snapshot>("status"));
+    }catch(e){setError(String(e));}
+    finally{setQueueBusy(false);if(command==="queue_start")setStarting(false);}
   }
   async function stop() {
     try{await invoke("cancel");setSnapshot(await invoke<Snapshot>("status"));}
@@ -63,16 +81,30 @@ function App() {
     {ready && <p className="good">Startup assets verified · external game launching is disabled</p>}
     <div className="stats"><div><span>New verified bytes</span><strong>{fmt(snapshot.stored_bytes)}</strong></div><div><span>Reused cache bytes</span><strong>{fmt(snapshot.cache_hit_bytes)}</strong></div></div>
     <div className="stats"><div><span>Average verified transfer rate</span><strong>{snapshot.verified_rate>0?fmt(snapshot.verified_rate)+"/s":"—"}</strong></div><div><span>Estimated remaining time</span><strong>{snapshot.eta_seconds===null?"—":snapshot.eta_seconds<60?snapshot.eta_seconds+" s":Math.ceil(snapshot.eta_seconds/60)+" min"}</strong></div></div>
-    {!busy && snapshot.phase==="cancelled" && (snapshot.mode==="demo" || snapshot.mode==="independent") && (snapshot.selection==="startup" || snapshot.selection==="all") && <button disabled={!online} onClick={()=>void start(snapshot.mode as "demo"|"independent",snapshot.selection as "startup"|"all")}>Resume verified transfer</button>}
+    {!busy && snapshot.phase==="cancelled" && (snapshot.mode==="demo" || snapshot.mode==="independent") && (snapshot.selection==="startup" || snapshot.selection==="all") && <button disabled={!online} onClick={()=>void (snapshot.queue_id!==null ? queueAction("queue_start",{id:snapshot.queue_id}) : start(snapshot.mode as "demo"|"independent",snapshot.selection as "startup"|"all"))}>Resume verified transfer</button>}
     {busy && <button className="secondary" disabled={!online || snapshot.phase==="stopping"} onClick={()=>void stop()}>Stop transfer</button>}
+  </section>;
+  const queuePanel=<section className="card" aria-label="Persistent download queue">
+    <div className="section-top"><div><span className="eyebrow">SAVED DOWNLOADS</span><h2>Download queue</h2></div><span>{queue.length} pending</span></div>
+    <p>Saved across restarts. Start a job explicitly; nothing starts automatically. Failed, stopped or interrupted jobs stay queued.</p>
+    {queueError ? <p role="alert">Queue unavailable: {queueError}</p> : queue.length===0 ? <p className="muted">No saved downloads yet.</p> :
+      <ol>{queue.map(job=><li key={job.id}>
+        <strong>{job.mode==="demo"?"Offline asset demo":"Independent package"} · {job.selection==="startup"?"Startup assets":"All assets"}</strong>
+        <div className="actions">
+          <button disabled={!online||busy||queueBusy||(job.mode==="independent"&&!provisioned)} onClick={()=>void queueAction("queue_start",{id:job.id})}>Start saved download {job.id}</button>
+          <button className="secondary" disabled={!online||busy||queueBusy} onClick={()=>void queueAction("queue_remove",{id:job.id})}>Remove saved download {job.id}</button>
+        </div>
+      </li>)}</ol>}
   </section>;
   const library=<div className="library">
     <section className="card"><div className="art"><span>01 / LOCAL DEMO</span><b>FLUX<span>BYTE</span></b><small>GENERATED ASSETS · 4 MiB</small></div>
       <h2>Offline streaming demo</h2><p>Explore startup-first delivery with locally generated data. No network or gaming account required.</p>
-      <div className="actions"><button disabled={!online||busy} onClick={()=>void start("demo","startup")}>Prepare startup</button><button className="secondary" disabled={!online||busy} onClick={()=>void start("demo","all")}>Get all assets</button></div></section>
+      <div className="actions"><button disabled={!online||busy} onClick={()=>void start("demo","startup")}>Prepare startup</button><button className="secondary" disabled={!online||busy} onClick={()=>void start("demo","all")}>Get all assets</button></div>
+      <div className="actions"><button className="secondary" disabled={!online||queueBusy||!!queueError} onClick={()=>void queueAction("queue_add",{mode:"demo",selection:"startup"})}>Queue demo startup</button><button className="secondary" disabled={!online||queueBusy||!!queueError} onClick={()=>void queueAction("queue_add",{mode:"demo",selection:"all"})}>Queue all demo assets</button></div></section>
     <section className="card"><span className="eyebrow">PUBLISHER CONTENT</span><h2>Independent package</h2>
       <p>{provisioned?"A local profile is configured. Its signature, authorization and sources will be checked before any transfer.":"No independent package has been provisioned by a trusted operator."}</p>
       <div className="actions"><button disabled={!online||busy||!provisioned} onClick={()=>void start("independent","startup")}>Prepare startup</button><button className="secondary" disabled={!online||busy||!provisioned} onClick={()=>void start("independent","all")}>Get all assets</button></div>
+      <div className="actions"><button className="secondary" disabled={!online||queueBusy||!!queueError||!provisioned} onClick={()=>void queueAction("queue_add",{mode:"independent",selection:"startup"})}>Queue independent startup</button><button className="secondary" disabled={!online||queueBusy||!!queueError||!provisioned} onClick={()=>void queueAction("queue_add",{mode:"independent",selection:"all"})}>Queue all independent assets</button></div>
     </section></div>;
   return <div className="shell">
     <aside><div className="brand"><span className="mark">F</span><div>FLUXBYTE<small>DESKTOP / ALPHA</small></div></div>
@@ -83,7 +115,7 @@ function App() {
       {error && <p className="error" role="alert">{error} <button className="textbutton" onClick={()=>setError("")}>Dismiss</button></p>}
       {page==="Overview" && <><section className="hero"><span className="eyebrow">START BEFORE THE DOWNLOAD ENDS</span><h2>Less waiting.<br/>More possibilities.</h2><p>Verified startup assets first. Explore progressive delivery without connecting a gaming account.</p><button disabled={!online||busy} onClick={()=>void start("demo","startup")}>Try the offline demo</button></section>{download}</>}
       {page==="Library" && library}
-      {page==="Downloads" && <>{download}<p className="muted">Stop preserves completed verified chunks. Resume revalidates authorization and reuses those chunks. Rate is verified new payload per second; ETA is approximate. Demo cache lasts for this app session.</p>{library}</>}
+      {page==="Downloads" && <>{download}{queuePanel}<p className="muted">Stop preserves completed verified chunks. Resume revalidates authorization and reuses those chunks. Rate is verified new payload per second; ETA is approximate. Demo cache lasts for this app session.</p>{library}</>}
       {page==="Security" && <section className="card"><span className="eyebrow">FAIL-CLOSED BY DESIGN</span><h2>Gaming accounts stay out of scope</h2><p>External content requires a verified publisher manifest and signed independent-content approval registry. The Rust engine checks permissions before accessing sources.</p><dl><dt>Commercial launchers and protected titles</dt><dd>Unsupported</dd><dt>Account login or credential collection</dt><dd>Not implemented</dd><dt>Process injection, DRM or anti-cheat interaction</dt><dd>Not implemented</dd><dt>Public peer networking</dt><dd>Disabled in desktop</dd><dt>Active download authorization</dt><dd>Local signed registry rechecked during transfer</dd><dt>Cross-process cache ownership</dt><dd>Exclusive external session lease</dd><dt>Security certification</dt><dd>Not certified</dd></dl></section>}
       {page==="Settings" && <section className="card"><h2>Application settings</h2><dl><dt>Package profile</dt><dd>{provisioned?"Configured; verified on use":"Not configured"}</dd><dt>Offline demo cache</dt><dd>Temporary, isolated per session</dd><dt>External cache</dt><dd>Operator provisioned and policy checked</dd><dt>Automatic updates</dt><dd>Disabled until signed updater is ready</dd><dt>Telemetry</dt><dd>No telemetry implemented</dd></dl><p>No administrator privileges, launcher credentials, driver installation or game launching is required by this desktop app.</p></section>}
       <footer>FluxByte 0.1.0 · Experimental independent-content prototype · No platform approval claimed</footer>

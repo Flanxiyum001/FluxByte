@@ -9,13 +9,16 @@ use fluxbyte::policy::{Approval, LiveApproval};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, io::Read, path::{Path,PathBuf},
     sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
-use tauri::State;
+use tauri::{Manager, State};
+mod queue;
+type QueueState = Arc<Result<Mutex<queue::Store>, String>>;
 
 type JobResult = Result<(), Box<dyn std::error::Error>>;
 
 #[derive(Clone, Serialize)]
 struct Snapshot {
     phase: &'static str,
+    queue_id: Option<u32>,
     mode: String,
     selection: String,
     verified_bytes: u64,
@@ -30,7 +33,7 @@ struct Snapshot {
 
 impl Default for Snapshot {
     fn default() -> Self {
-        Self { phase:"idle",mode:String::new(),selection:String::new(),verified_bytes:0,
+        Self { phase:"idle",queue_id:None,mode:String::new(),selection:String::new(),verified_bytes:0,
             total_bytes:0,startup_bytes:0,stored_bytes:0,cache_hit_bytes:0,verified_rate:0,eta_seconds:None,
             message:"Choose the offline demo or a provisioned independent package.".into() }
     }
@@ -46,6 +49,7 @@ struct AppState {
     demo_cache: Arc<tempfile::TempDir>,
     // Captured once from the trusted launch environment, never from the WebView.
     profile: Option<PathBuf>,
+    queue: QueueState,
 }
 
 #[derive(Deserialize)]
@@ -129,8 +133,15 @@ fn deliver(shared:&Shared,manifest:&VerifiedManifest,cache:&Cache,sources:Vec<So
     Ok(())
 }
 
-fn external(shared:&Shared,path:&Path,selection:Selection)->JobResult {
-    let p:Profile=serde_json::from_slice(&read_limited(path,64*1024)?)?;
+fn checked_profile(path:&Path,expected:Option<&str>)->Result<Vec<u8>,Box<dyn std::error::Error>> {
+    let bytes=read_limited(path,64*1024)?;
+    if expected.is_some_and(|digest| blake3::hash(&bytes).to_hex().as_str()!=digest) {
+        return Err("Provisioned profile changed; remove and requeue after reviewing it".into());
+    }
+    Ok(bytes)
+}
+fn external(shared:&Shared,path:&Path,selection:Selection,expected:Option<&str>)->JobResult {
+    let p:Profile=serde_json::from_slice(&checked_profile(path,expected)?)?;
     let bytes=read_limited(&p.manifest,MAX_MANIFEST as u64)?;
     let key=VerifyingKey::from_bytes(&hex::<32>(&p.publisher_key)?)?;
     let signature=Signature::from_bytes(&hex::<64>(&p.signature)?);
@@ -166,22 +177,62 @@ fn cancel(state:State<'_,AppState>)->Result<(),String> {
     Ok(())
 }
 
+fn queue_lock(state:&QueueState)->Result<std::sync::MutexGuard<'_,queue::Store>,String> {
+    state.as_ref().as_ref().map_err(|e|e.clone())?.lock().map_err(|_|"Queue state unavailable".into())
+}
+
+#[tauri::command]
+fn queue_list(state:State<'_,AppState>)->Result<Vec<queue::Entry>,String> {
+    Ok(queue_lock(&state.queue)?.entries())
+}
+#[tauri::command]
+fn queue_add(state:State<'_,AppState>,mode:String,selection:String)->Result<queue::Entry,String> {
+    let digest=match mode.as_str() {
+        "demo"=>None,
+        "independent"=>{
+            let path=state.profile.as_deref().ok_or("No trusted independent package provisioned")?;
+            let bytes=checked_profile(path,None).map_err(|e|e.to_string())?;
+            Some(blake3::hash(&bytes).to_hex().to_string())
+        }
+        _=>return Err("Unsupported content".into()),
+    };
+    queue_lock(&state.queue)?.add(mode,selection,digest)
+}
+#[tauri::command]
+fn queue_remove(state:State<'_,AppState>,id:u32)->Result<(),String> {
+    let status=state.shared.status.lock().map_err(|_|"State unavailable")?;
+    if matches!(status.phase,"running"|"stopping") {return Err("Stop the active transfer before removing queue entries".into());}
+    queue_lock(&state.queue)?.remove(id)
+}
+#[tauri::command]
+fn queue_start(state:State<'_,AppState>,id:u32)->Result<(),String> {
+    start_transfer(&state,String::new(),String::new(),Some(id))
+}
 #[tauri::command]
 fn start(state:State<'_,AppState>,mode:String,selection:String)->Result<(),String> {
+    start_transfer(&state,mode,selection,None)
+}
+
+fn start_transfer(state:&AppState,mut mode:String,mut selection:String,queue_id:Option<u32>)->Result<(),String> {
+    let shared=Arc::clone(&state.shared);
+    let mut status=shared.status.lock().map_err(|_|"State unavailable")?;
+    if matches!(status.phase,"running"|"stopping") {return Err("A transfer is already running".into());}
+    let digest=if let Some(id)=queue_id {
+        let entry=queue_lock(&state.queue)?.get(id)?;
+        mode=entry.mode;selection=entry.selection;
+        entry.profile_digest
+    } else {None};
     let selected=match selection.as_str() {
         "startup"=>Selection::Startup,"all"=>Selection::All,_=>return Err("Unknown selection".into())
     };
     if !matches!(mode.as_str(),"demo"|"independent") { return Err("Unsupported content".into()); }
     if mode=="independent" && state.profile.is_none() { return Err("No trusted independent package provisioned".into()); }
-    let shared=Arc::clone(&state.shared);
     let cache=Arc::clone(&state.demo_cache);
     let profile=state.profile.clone();
-    {
-        let mut s=shared.status.lock().map_err(|_|"State unavailable")?;
-        if matches!(s.phase,"running"|"stopping") { return Err("A transfer is already running".into()); }
-        shared.cancel.store(false,Ordering::Release);
-        *s=Snapshot{phase:"running",mode:mode.clone(),selection,..Snapshot::default()};
-    }
+    let queue=Arc::clone(&state.queue);
+    shared.cancel.store(false,Ordering::Release);
+    *status=Snapshot{phase:"running",queue_id,mode:mode.clone(),selection,..Snapshot::default()};
+    drop(status);
     let worker=Arc::clone(&shared);
     if std::thread::Builder::new().name("fluxbyte-desktop-delivery".into()).spawn(move|| {
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->JobResult {
@@ -189,13 +240,20 @@ fn start(state:State<'_,AppState>,mode:String,selection:String)->Result<(),Strin
                 let (manifest,sources)=demo_fixture()?;
                 deliver(&worker,&manifest,&Cache::open(cache.path())?,sources,selected,manifest.total_bytes(),None)
             } else {
-                external(&worker,profile.as_deref().ok_or("No profile")?,selected)
+                external(&worker,profile.as_deref().ok_or("No profile")?,selected,digest.as_deref())
             }
         }));
         if let Ok(mut s)=worker.status.lock() {
             s.verified_rate=0;s.eta_seconds=None;
             match result {
-                Ok(Ok(()))=>{s.phase="complete";s.message="Selected content verified".into();}
+                Ok(Ok(()))=>{
+                    s.phase="complete";s.message="Selected content verified".into();
+                    if let Some(id)=queue_id {
+                        if let Err(e)=queue_lock(&queue).and_then(|mut q|q.remove(id)) {
+                            s.message=format!("Selected content verified; queue entry retained: {e}");
+                        }
+                    }
+                }
                 Ok(Err(e)) if e.downcast_ref::<DeliveryError>().is_some_and(|e|matches!(e,DeliveryError::Cancelled))=>{
                     s.phase="cancelled";s.message="Stopped. Verified chunks can be reused.".into();
                 }
@@ -212,10 +270,15 @@ fn start(state:State<'_,AppState>,mode:String,selection:String)->Result<(),Strin
 
 fn main() {
     let demo_cache=tempfile::tempdir().expect("Unable to create isolated demo cache");
-    let state=AppState{shared:Arc::new(Shared::default()),demo_cache:Arc::new(demo_cache),
-        profile:std::env::var_os("FLUXBYTE_DESKTOP_PROFILE").map(PathBuf::from)};
-    tauri::Builder::default().manage(state)
-        .invoke_handler(tauri::generate_handler![status,provisioned,start,cancel])
+    tauri::Builder::default().setup(move |app| {
+        let queue=app.path().app_data_dir().map_err(|e|e.to_string())
+            .and_then(|dir|queue::Store::open(&dir)).map(Mutex::new);
+        app.manage(AppState{shared:Arc::new(Shared::default()),demo_cache:Arc::new(demo_cache),
+            profile:std::env::var_os("FLUXBYTE_DESKTOP_PROFILE").map(PathBuf::from),
+            queue:Arc::new(queue)});
+        Ok(())
+    })
+        .invoke_handler(tauri::generate_handler![status,provisioned,start,cancel,queue_list,queue_add,queue_remove,queue_start])
         .run(tauri::generate_context!()).expect("Unable to start FluxByte desktop");
 }
 
@@ -238,6 +301,16 @@ mod tests {
         assert_eq!(final_state.verified_bytes,4*1024*1024);
         assert_eq!(final_state.cache_hit_bytes,1024*1024);
         assert_eq!(final_state.stored_bytes,3*1024*1024);
+    }
+    #[test]
+    fn queued_profile_digest_is_checked_against_exact_bytes() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("profile.json");
+        fs::write(&path,b"original").unwrap();
+        let digest=blake3::hash(b"original").to_hex().to_string();
+        assert_eq!(checked_profile(&path,Some(&digest)).unwrap(),b"original");
+        fs::write(&path,b"changed").unwrap();
+        assert!(checked_profile(&path,Some(&digest)).is_err());
     }
     #[test]
     fn cancelled_delivery_never_fetches() {
