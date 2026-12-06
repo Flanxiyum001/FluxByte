@@ -57,9 +57,9 @@ function App() {
     <div className="section-top"><div><span className="eyebrow">TRANSFER</span>
       <h2>{snapshot.mode==="demo"?"Offline asset demo":snapshot.mode==="independent"?"Independent package":"No active transfer"}</h2>
     </div><span className={"status "+snapshot.phase}>{snapshot.phase}</span></div>
-    <progress max={100} value={percent} aria-label="Verified download progress"/>
-    <div className="metricline"><strong>{percent.toFixed(0)}% verified</strong><span>{fmt(snapshot.verified_bytes)} / {fmt(snapshot.total_bytes)}</span></div>
-    <p role="status">{snapshot.message}</p>
+    <progress max={100} value={percent} aria-label="Verified download progress" aria-valuetext={percent.toFixed(0)+"% verified"}/>
+    <div className="metricline"><strong role="status" aria-label={percent.toFixed(0)+"% verified"}>{percent.toFixed(0)}% verified</strong><span>{fmt(snapshot.verified_bytes)} / {fmt(snapshot.total_bytes)}</span></div>
+    <p role="status" aria-live="polite" aria-label={snapshot.message}>{snapshot.message}</p>
     {ready && <p className="good">Startup assets verified · external game launching is disabled</p>}
     <div className="stats"><div><span>New verified bytes</span><strong>{fmt(snapshot.stored_bytes)}</strong></div><div><span>Reused cache bytes</span><strong>{fmt(snapshot.cache_hit_bytes)}</strong></div></div>
     <div className="stats"><div><span>Average verified transfer rate</span><strong>{snapshot.verified_rate>0?fmt(snapshot.verified_rate)+"/s":"—"}</strong></div><div><span>Estimated remaining time</span><strong>{snapshot.eta_seconds===null?"—":snapshot.eta_seconds<60?snapshot.eta_seconds+" s":Math.ceil(snapshot.eta_seconds/60)+" min"}</strong></div></div>
