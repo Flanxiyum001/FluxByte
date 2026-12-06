@@ -1,6 +1,7 @@
 //! Local, fail-closed authorization for external CLI content.
 //! An approval is a local operator review record, NOT a platform license,
 //! an entitlement token, or proof of publisher permission.
+mod registry;
 use crate::{valid_hash, VerifiedManifest};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::Deserialize;
@@ -17,6 +18,10 @@ pub enum PolicyError {
     Denied,
     #[error("external content denied: unapproved source or destination")]
     Endpoint,
+    #[error("external content denied: missing, invalid, expired or revoked signed registry grant")]
+    Registry,
+    #[error("external content denied: authorization or package rollback detected")]
+    Rollback,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -24,6 +29,8 @@ pub enum PolicyError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Approval {
+    #[serde(skip)]
+    approval_digest: String,
     schema: u32,
     distribution: String,
     package: String,
@@ -76,7 +83,9 @@ impl Approval {
         let mut bytes = Vec::new();
         fs::File::open(path)?.take(MAX_APPROVAL+1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_APPROVAL { return Err(denied()); }
-        serde_json::from_slice(&bytes).map_err(|_| denied())
+        let mut approval: Self = serde_json::from_slice(&bytes).map_err(|_| denied())?;
+        approval.approval_digest = blake3::hash(&bytes).to_hex().to_string();
+        Ok(approval)
     }
 
     pub fn authorize(&self, manifest: &VerifiedManifest, bytes: &[u8], key: &VerifyingKey,
@@ -101,6 +110,8 @@ impl Approval {
                 return Err(PolicyError::Endpoint);
             }
         }
+        registry::authorize(&self.approval_digest, &manifest.0.package, manifest.0.version,
+            &self.manifest_blake3, now)?;
         Ok(())
     }
 
@@ -158,7 +169,7 @@ mod tests {
             chunks:vec![Chunk{hash:blake3::hash(b"boot").to_hex().to_string(), size:4, startup:true}] }).unwrap();
         let mut signed = b"fluxbyte-manifest-v1\0".to_vec(); signed.extend_from_slice(&bytes);
         let m = VerifiedManifest::verify(&bytes,&key.sign(&signed),&vk,"indie-test",1).unwrap();
-        let mut p = Approval { schema:1, distribution:"independent".into(), package:"indie-test".into(),
+        let mut p = Approval { approval_digest:String::new(), schema:1, distribution:"independent".into(), package:"indie-test".into(),
             manifest_blake3:blake3::hash(&bytes).to_hex().to_string(),
             publisher_key_blake3:blake3::hash(&vk.to_bytes()).to_hex().to_string(),
             expires_unix:200,operation:"fetch".into(),max_bytes:4,cache_dir:"".into(),
