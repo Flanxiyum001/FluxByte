@@ -384,6 +384,31 @@ mod tests {
         assert!(matches!(worker.join().unwrap(),Err(DeliveryError::Cancelled)));
     }
     #[test]
+    fn paired_relay_carries_end_to_end_authenticated_peer_tls(){
+        use crate::relay::relay_once;
+        let tmp=tempfile::tempdir().unwrap();
+        let c=chunk(b"boot");let m=manifest(c.clone());
+        std::fs::write(tmp.path().join(&c.hash),b"boot").unwrap();
+        let generated=rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let root=generated.cert.der().clone();
+        let key=PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der()).into();
+        let mut server=PeerServer::new(&m,Cache::open(tmp.path()).unwrap(),vec![root.clone()],key,token(7),4).unwrap();
+        let left=TcpListener::bind("127.0.0.1:0").unwrap();
+        let right=TcpListener::bind("127.0.0.1:0").unwrap();
+        let a=left.local_addr().unwrap();let b=right.local_addr().unwrap();
+        let relay=std::thread::spawn(move||relay_once(left,right,1024*1024,Duration::from_secs(10),&||false));
+        let worker=std::thread::spawn(move||{
+            let stream=TcpStream::connect(b).unwrap();
+            server.serve_one(stream,None,&||false).unwrap();
+            server.remaining_bytes()
+        });
+        let mut source=PeerSource::new(a,"localhost",root.clone(),token(7)).unwrap();
+        source.expected_leaf=Some(blake3::hash(root.as_ref()).to_hex().to_string());
+        assert_eq!(source.fetch(&c).unwrap(),b"boot");
+        assert_eq!(worker.join().unwrap(),0);
+        assert!(relay.join().unwrap().unwrap().forwarded_wire_bytes>4);
+    }
+    #[test]
     fn direct_leaf_pin_is_checked_before_token_is_sent(){
         let (mut source,root,_,worker)=fixture(4,1);
         source.expected_leaf=Some(blake3::hash(root.as_ref()).to_hex().to_string());
