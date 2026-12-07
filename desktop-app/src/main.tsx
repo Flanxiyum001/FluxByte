@@ -63,7 +63,7 @@ function App() {
   useEffect(()=>{
     if(page!=="Settings"||!online)return;
     let active=true;
-    void invoke<RateSettings>("rate_get").then(s=>{if(active){setRate(s);setRateInput(String(s.effective_kib??Math.min(2048,s.operator_limit_kib??2048)));setRateError("");}}).catch(e=>{if(active){setRate(null);setRateError(String(e));}});
+    void invoke<RateSettings>("rate_get").then(s=>{if(active){setRate(s);setRateInput(String(s.selected_kib===null?Math.min(2048,s.operator_limit_kib??2048):(s.effective_kib??s.selected_kib)));setRateError("");}}).catch(e=>{if(active){setRate(null);setRateError(String(e));}});
     return()=>{active=false;};
   },[page,online]);
   async function saveRate(rateKib:number|null){
