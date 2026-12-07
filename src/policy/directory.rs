@@ -99,13 +99,13 @@ pub(super) fn scope(d:&Directory)->String{
     h.update(d.manifest_blake3.as_bytes());h.update(d.recipient.to_string().as_bytes());
     h.finalize().to_hex().to_string()
 }
-fn match_scope(d:&Directory,approval:&Approval)->Result<(),PolicyError>{
+pub(super) fn match_scope(d:&Directory,approval:&Approval)->Result<(),PolicyError>{
     let g=approval.direct_wan.as_ref().ok_or_else(deny)?;
     if d.package!=approval.package||d.manifest_blake3!=approval.manifest_blake3||d.recipient!=g.recipient
         ||approval.operation!="peer-fetch"||approval.distribution!="independent"||!approval.redistribution_authorized{return Err(deny());}
     Ok(())
 }
-fn select(d:&Directory,approval:&Approval,cert:&[u8],token:&[u8;32])->Result<DirectWanPermit,PolicyError>{
+pub(super) fn select(d:&Directory,approval:&Approval,cert:&[u8],token:&[u8;32])->Result<DirectWanPermit,PolicyError>{
     match_scope(d,approval)?;
     let e=d.peers.iter().find(|e|e.approval_digest==approval.approval_digest).ok_or_else(deny)?;
     let g=approval.direct_wan.as_ref().ok_or_else(deny)?;
@@ -139,6 +139,14 @@ pub(super) fn discover(approval:&Approval,manifest:&VerifiedManifest,bytes:&[u8]
     let g=approval.direct_wan.as_ref().ok_or_else(deny)?;
     approval.direct_wan_pairing(g.server,None,cert,token,false)?;
     approval.authorize(manifest,bytes,publisher,"peer-fetch",cache,budget)?;
+    let d=load_directory(approval)?;
+    let permit=select(&d,approval,cert,token)?;
+    approval.authorize(manifest,bytes,publisher,"peer-fetch",cache,budget)?;
+    discovered(permit,&d)
+}
+
+// A single authenticated snapshot is shared across every group source.
+pub(super) fn load_directory(approval:&Approval)->Result<Directory,PolicyError>{
     let url=std::env::var("FLUXBYTE_PEER_DIRECTORY_URL").map_err(|_|deny())?;
     let before=registry::now_unix()?;
     let envelope=registry::fetch_directory(registry::endpoint(&url)?,MAX_BYTES*4)?;
@@ -159,10 +167,13 @@ pub(super) fn discover(approval:&Approval,manifest:&VerifiedManifest,bytes:&[u8]
     let authority=blake3::hash(&key.to_bytes()).to_hex().to_string();
     let digest=blake3::hash(&raw).to_hex().to_string();
     persist_observation(&dir,&authority,&scope(&d),d.sequence,&digest,now)?;
-    let permit=select(&d,approval,cert,token)?;
-    approval.authorize(manifest,bytes,publisher,"peer-fetch",cache,budget)?;
     let after=registry::now_unix()?;
     if after<now||after>=d.expires_unix{return Err(deny());}
+    Ok(d)
+}
+pub(super) fn discovered(permit:DirectWanPermit,d:&Directory)->Result<DiscoveredPeer,PolicyError>{
+    let after=registry::now_unix()?;
+    if after<d.issued_unix||after>=d.expires_unix{return Err(deny());}
     Ok(DiscoveredPeer{permit,observed_unix:after,expires_unix:d.expires_unix,
         deadline:Instant::now()+Duration::from_secs(d.expires_unix-after),stopped:AtomicBool::new(false)})
 }
