@@ -3,6 +3,8 @@
 //! an entitlement token, or proof of publisher permission.
 mod registry;
 mod directory;
+mod directory_publisher;
+pub use directory_publisher::publish_directory;
 pub use directory::DiscoveredPeer;
 mod live;
 pub use live::{CacheSession, LiveApproval, SessionCheck};
@@ -101,7 +103,9 @@ impl Approval {
     /// can be separately provisioned for opt-in HTTPS retrieval.
     pub fn load() -> Result<Self, PolicyError> {
         let path = std::env::var_os("FLUXBYTE_APPROVAL").ok_or(PolicyError::Missing)?;
-        let path = Path::new(&path);
+        Self::load_path(Path::new(&path))
+    }
+    fn load_path(path:&Path)->Result<Self,PolicyError>{
         if !path.is_absolute() || !fs::symlink_metadata(path)?.is_file() || protected_component(path) {
             return Err(denied());
         }

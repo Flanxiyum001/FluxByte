@@ -11,25 +11,25 @@ const MAX_ENTRIES:usize=16;
 const MAX_SCOPES:usize=4096;
 const MAX_LEDGER:u64=2*1024*1024;
 const MAX_AGE:u64=300;
-const DOMAIN:&[u8]=b"fluxbyte-peer-directory-v1\0";
+pub(super) const DOMAIN:&[u8]=b"fluxbyte-peer-directory-v1\0";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope { directory:String, signature:String }
-#[derive(Deserialize)]
+#[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Directory {
-    schema:u32, sequence:u64, issued_unix:u64, expires_unix:u64,
-    distribution:String, package:String, manifest_blake3:String, recipient:IpAddr,
-    peers:Vec<Entry>,
+pub(super) struct Directory {
+    pub(super) schema:u32, pub(super) sequence:u64, pub(super) issued_unix:u64, pub(super) expires_unix:u64,
+    pub(super) distribution:String, pub(super) package:String, pub(super) manifest_blake3:String, pub(super) recipient:IpAddr,
+    pub(super) peers:Vec<Entry>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
-    approval_digest:String, server:SocketAddr, server_cert_blake3:String, token_blake3:String,
+pub(super) struct Entry {
+    pub(super) approval_digest:String, pub(super) server:SocketAddr, pub(super) server_cert_blake3:String, pub(super) token_blake3:String,
 }
 fn deny()->PolicyError{PolicyError::Registry}
-fn verify(bytes:&[u8],sig:&Signature,key:&VerifyingKey,now:u64)->Result<Directory,PolicyError>{
+pub(super) fn verify(bytes:&[u8],sig:&Signature,key:&VerifyingKey,now:u64)->Result<Directory,PolicyError>{
     if bytes.len() as u64>MAX_BYTES || key==&SigningKey::from_bytes(&[42;32]).verifying_key(){return Err(deny());}
     let mut signed=DOMAIN.to_vec();signed.extend_from_slice(bytes);
     key.verify_strict(&signed,sig).map_err(|_|deny())?;
@@ -72,7 +72,7 @@ impl Ledger{
 }
 struct Lock(PathBuf);
 impl Drop for Lock{fn drop(&mut self){let _=fs::remove_file(&self.0);}}
-fn persist_observation(dir:&Path,authority:&str,scope:&str,sequence:u64,digest:&str,now:u64)->Result<(),PolicyError>{
+pub(super) fn persist_observation(dir:&Path,authority:&str,scope:&str,sequence:u64,digest:&str,now:u64)->Result<(),PolicyError>{
     let lock=dir.join("peer-directory.lock");
     let file=fs::OpenOptions::new().write(true).create_new(true).open(&lock)?;
     let _lock=Lock(lock);drop(file);
@@ -92,7 +92,7 @@ fn persist_observation(dir:&Path,authority:&str,scope:&str,sequence:u64,digest:&
     fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
-fn scope(d:&Directory)->String{
+pub(super) fn scope(d:&Directory)->String{
     let mut h=blake3::Hasher::new();
     h.update(b"fluxbyte-directory-scope-v1\0");
     h.update(&(d.package.len() as u64).to_be_bytes());h.update(d.package.as_bytes());

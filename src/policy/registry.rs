@@ -132,6 +132,13 @@ fn verify_registry(bytes:&[u8], sig:&Signature, key:&VerifyingKey, now:u64) -> R
     Ok(r)
 }
 
+pub(super) fn publication_registry(bytes:&[u8],sig:&Signature,key:&VerifyingKey,now:u64,
+    fetch_digest:&str,serve_digest:&str)->Result<(u64,u64,bool),PolicyError>{
+    if bytes.len() as u64>MAX_FILE{return Err(PolicyError::Registry);}
+    let r=verify_registry(bytes,sig,key,now)?;
+    let allowed=r.approval_digests.iter().any(|d|d==fetch_digest)&&r.approval_digests.iter().any(|d|d==serve_digest);
+    Ok((r.sequence,r.expires_unix,allowed))
+}
 impl Ledger {
     fn observe(&mut self, authority:&str, r:&Registry, digest:&str, now:u64) -> Result<(),PolicyError> {
         if self.schema!=1 || self.authority!=authority || self.observed_unix>now
