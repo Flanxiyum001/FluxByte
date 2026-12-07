@@ -139,14 +139,14 @@ pub(super) fn discover(approval:&Approval,manifest:&VerifiedManifest,bytes:&[u8]
     let g=approval.direct_wan.as_ref().ok_or_else(deny)?;
     approval.direct_wan_pairing(g.server,None,cert,token,false)?;
     approval.authorize(manifest,bytes,publisher,"peer-fetch",cache,budget)?;
-    let d=load_directory(approval)?;
+    let (d,observed)=load_directory(approval)?;
     let permit=select(&d,approval,cert,token)?;
     approval.authorize(manifest,bytes,publisher,"peer-fetch",cache,budget)?;
-    discovered(permit,&d)
+    discovered(permit,&d,observed)
 }
 
 // A single authenticated snapshot is shared across every group source.
-pub(super) fn load_directory(approval:&Approval)->Result<Directory,PolicyError>{
+pub(super) fn load_directory(approval:&Approval)->Result<(Directory,u64),PolicyError>{
     let url=std::env::var("FLUXBYTE_PEER_DIRECTORY_URL").map_err(|_|deny())?;
     let before=registry::now_unix()?;
     let envelope=registry::fetch_directory(registry::endpoint(&url)?,MAX_BYTES*4)?;
@@ -169,11 +169,11 @@ pub(super) fn load_directory(approval:&Approval)->Result<Directory,PolicyError>{
     persist_observation(&dir,&authority,&scope(&d),d.sequence,&digest,now)?;
     let after=registry::now_unix()?;
     if after<now||after>=d.expires_unix{return Err(deny());}
-    Ok(d)
+    Ok((d,after))
 }
-pub(super) fn discovered(permit:DirectWanPermit,d:&Directory)->Result<DiscoveredPeer,PolicyError>{
+pub(super) fn discovered(permit:DirectWanPermit,d:&Directory,observed:u64)->Result<DiscoveredPeer,PolicyError>{
     let after=registry::now_unix()?;
-    if after<d.issued_unix||after>=d.expires_unix{return Err(deny());}
+    if after<observed||after>=d.expires_unix{return Err(deny());}
     Ok(DiscoveredPeer{permit,observed_unix:after,expires_unix:d.expires_unix,
         deadline:Instant::now()+Duration::from_secs(d.expires_unix-after),stopped:AtomicBool::new(false)})
 }
