@@ -124,13 +124,13 @@ pub fn deliver_directory_group(config:DirectoryGroupConfig,manifest:&VerifiedMan
     for c in &candidates{
         lease.check_quota(cache_path,budget,c.approval.max_cache_bytes)?;
     }
-    let directory=directory::load_directory(&candidates[0].approval)?;
+    let (directory,observed)=directory::load_directory(&candidates[0].approval)?;
     let mut peers=Vec::with_capacity(candidates.len());
     let mut checks=Vec::with_capacity(candidates.len());
     for c in &candidates{
         let permit=directory::select(&directory,&c.approval,c.root.as_ref(),&c.token)?;
         c.approval.authorize(manifest,bytes,publisher,"peer-fetch",cache_path,budget)?;
-        peers.push(Arc::new(directory::discovered(permit,&directory)?));
+        peers.push(Arc::new(directory::discovered(permit,&directory,observed)?));
         checks.push(c.approval.live_guard(manifest).into_owned());
     }
     let gate=Arc::new(GroupGate{checks:Mutex::new(checks),peers});
