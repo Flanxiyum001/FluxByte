@@ -55,7 +55,7 @@ struct AppState {
     profile: Option<PathBuf>,
     queue: QueueState,
     catalog: Option<catalog::Config>,
-    rate: Mutex<Result<RateSettings,String>>,
+    rate: Mutex<Result<rate_settings::Store,String>>,
 }
 
 #[derive(Deserialize)]
@@ -187,7 +187,8 @@ fn catalog_list(state:State<'_,AppState>)->Result<Vec<catalog::Entry>,String> {
 
 #[tauri::command]
 fn rate_get(state:State<'_,AppState>)->Result<RateSettings,String>{
-    state.rate.lock().map_err(|_|"Download settings unavailable".to_string())?.clone()
+    let guard=state.rate.lock().map_err(|_|"Download settings unavailable".to_string())?;
+    Ok(guard.as_ref().map_err(|e|e.clone())?.settings())
 }
 #[tauri::command]
 fn rate_set(state:State<'_,AppState>,rate_kib:Option<u64>)->Result<RateSettings,String>{
@@ -196,8 +197,7 @@ fn rate_set(state:State<'_,AppState>,rate_kib:Option<u64>)->Result<RateSettings,
     if matches!(status.phase,"running"|"stopping"){return Err("Stop the active transfer before changing its rate".into());}
     let mut guard=state.rate.lock().map_err(|_|"Download settings unavailable")?;
     let settings=guard.as_mut().map_err(|e|e.clone())?;
-    settings.select(rate_kib)?;
-    Ok(*settings)
+    settings.select(rate_kib)
 }
 
 #[tauri::command]
@@ -263,7 +263,7 @@ fn start_transfer(state:&AppState,mut mode:String,mut selection:String,queue_id:
     if !matches!(mode.as_str(),"demo"|"independent") { return Err("Unsupported content".into()); }
     if mode=="independent" && (state.profile.is_none() || state.catalog.is_none()) { return Err("Trusted profile and signed catalog required".into()); }
     let rate_kib=if mode=="independent" {
-        state.rate.lock().map_err(|_|"Download settings unavailable")?.as_ref().map_err(|e|e.clone())?.effective_kib
+        state.rate.lock().map_err(|_|"Download settings unavailable")?.as_ref().map_err(|e|e.clone())?.settings().effective_kib
     }else{None};
     let cache=Arc::clone(&state.demo_cache);
     let profile=state.profile.clone();
@@ -312,10 +312,12 @@ fn main() {
     tauri::Builder::default().setup(move |app| {
         let queue=app.path().app_data_dir().map_err(|e|e.to_string())
             .and_then(|dir|queue::Store::open(&dir)).map(Mutex::new);
+        let rate=app.path().app_data_dir().map_err(|e|e.to_string())
+            .and_then(|dir|rate_settings::Store::open(&dir,std::env::var_os("FLUXBYTE_DOWNLOAD_RATE_KIB").as_deref()));
         app.manage(AppState{shared:Arc::new(Shared::default()),demo_cache:Arc::new(demo_cache),
             profile:std::env::var_os("FLUXBYTE_DESKTOP_PROFILE").map(PathBuf::from),
             queue:Arc::new(queue),catalog:catalog::Config::from_env(),
-            rate:Mutex::new(RateSettings::from_operator(std::env::var_os("FLUXBYTE_DOWNLOAD_RATE_KIB").as_deref()))});
+            rate:Mutex::new(rate)});
         Ok(())
     })
         .invoke_handler(tauri::generate_handler![status,provisioned,start,cancel,queue_list,queue_add,queue_remove,queue_start,catalog_list,rate_get,rate_set])

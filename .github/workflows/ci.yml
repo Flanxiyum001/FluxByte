@@ -258,6 +258,7 @@ jobs:
             function Find-NamedElement([string]$name) {
               $p.Refresh()
               if ($p.HasExited) { throw 'Desktop exited during bandwidth settings test' }
+              if ($p.MainWindowHandle -eq 0) { return $null }
               $w = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
               $c = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $name)
               return $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c)
@@ -277,7 +278,23 @@ jobs:
             }
             Invoke-Until 'Settings' 'Download rate 4096 KiB/s'
             Invoke-Until 'Apply download limit' 'Download rate 2048 KiB/s'
+            # Close and relaunch the real application; the native store must
+            # retain the preference while leaving the transfer state idle.
+            $null = $p.CloseMainWindow()
+            if (-not $p.WaitForExit(10000)) { throw 'Desktop did not close for persistence test' }
+            $oldProcess = $p
+            $p = Start-Process -FilePath $exe -PassThru
+            $oldProcess.Dispose()
+            $idle = $false
+            for ($i=0; $i -lt 90; $i++) {
+              $demo = Find-NamedElement 'Try the offline demo'
+              if ($null -ne $demo -and $demo.Current.IsEnabled) { $idle = $true; break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $idle) { throw 'Relaunched desktop did not return to idle Overview' }
+            Invoke-Until 'Settings' 'Download rate 2048 KiB/s'
             Invoke-Until 'Use operator default' 'Download rate 4096 KiB/s'
+            Write-Host 'Native GUI download rate persistence after restart passed.'
             Write-Host 'Native GUI bandwidth setting apply and operator reset passed.'
           } finally {
             if (-not $p.HasExited) {
