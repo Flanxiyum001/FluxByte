@@ -6,7 +6,7 @@ use ed25519_dalek::{Signature,SigningKey,VerifyingKey};
 use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeMap,BTreeSet},fs,io::Write,net::{IpAddr,SocketAddr},path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering},time::{Instant,Duration}};
 
-const MAX_BYTES:u64=128*1024;
+pub(super) const MAX_BYTES:u64=128*1024;
 const MAX_ENTRIES:usize=16;
 const MAX_SCOPES:usize=4096;
 const MAX_LEDGER:u64=2*1024*1024;
@@ -46,7 +46,7 @@ pub(super) fn verify(bytes:&[u8],sig:&Signature,key:&VerifyingKey,now:u64)->Resu
     }
     Ok(d)
 }
-fn parse_envelope(bytes:&[u8])->Result<(Vec<u8>,Signature),PolicyError>{
+pub(super) fn parse_envelope(bytes:&[u8])->Result<(Vec<u8>,Signature),PolicyError>{
     if bytes.len() as u64>MAX_BYTES*4{return Err(deny());}
     let envelope:Envelope=serde_json::from_slice(bytes).map_err(|_|deny())?;
     if envelope.directory.len() as u64>MAX_BYTES{return Err(deny());}
@@ -141,7 +141,7 @@ pub(super) fn discover(approval:&Approval,manifest:&VerifiedManifest,bytes:&[u8]
     approval.authorize(manifest,bytes,publisher,"peer-fetch",cache,budget)?;
     let url=std::env::var("FLUXBYTE_PEER_DIRECTORY_URL").map_err(|_|deny())?;
     let before=registry::now_unix()?;
-    let envelope=registry::fetch_bounded(registry::endpoint(&url)?,MAX_BYTES*4)?;
+    let envelope=registry::fetch_directory(registry::endpoint(&url)?,MAX_BYTES*4)?;
     let (raw,sig)=parse_envelope(&envelope)?;
     let key=registry::read(&registry::env_path("FLUXBYTE_AUTHORITY_KEY")?,64)?;
     let key=VerifyingKey::from_bytes(&registry::hex::<32>(std::str::from_utf8(&key).map_err(|_|deny())?)?).map_err(|_|deny())?;

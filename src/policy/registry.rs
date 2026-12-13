@@ -47,6 +47,34 @@ pub(super) fn fetch_bounded(url:Url,max:u64)->Result<Vec<u8>,PolicyError>{
     let client=client_builder().build().map_err(|_|PolicyError::Registry)?;
     fetch_with_limit(&client,url,max)
 }
+/// Directory-specific client authentication. The credential is sent only
+/// to the explicitly provisioned HTTPS authority, with dedicated trust.
+pub(super) fn fetch_directory(url:Url,max:u64)->Result<Vec<u8>,PolicyError>{
+    let identity=std::env::var_os("FLUXBYTE_PEER_DIRECTORY_IDENTITY");
+    let trust=std::env::var_os("FLUXBYTE_PEER_DIRECTORY_TRUST");
+    match (identity,trust){
+        (None,None)=>fetch_bounded(url,max),
+        (Some(identity),Some(trust))=>{
+            let identity=Path::new(&identity);
+            #[cfg(unix)]{
+                use std::os::unix::fs::PermissionsExt;
+                if fs::metadata(identity)?.permissions().mode()&0o077!=0{return Err(PolicyError::Registry);}
+            }
+            let pem=zeroize::Zeroizing::new(read(identity,64*1024)?);
+            let roots=rustls_pemfile::certs(&mut std::io::Cursor::new(read(Path::new(&trust),64*1024)?))
+                .collect::<Result<Vec<_>,_>>()?;
+            if roots.len()!=1{return Err(PolicyError::Registry);}
+            let root=reqwest::Certificate::from_der(roots[0].as_ref()).map_err(|_|PolicyError::Registry)?;
+            let identity=reqwest::Identity::from_pem(pem.as_slice()).map_err(|_|PolicyError::Registry)?;
+            let client=client_builder().http1_only().min_tls_version(reqwest::tls::Version::TLS_1_3)
+                .tls_built_in_root_certs(false).add_root_certificate(root).identity(identity)
+                .build().map_err(|_|PolicyError::Registry)?;
+            if max==0||max>MAX_ENVELOPE{return Err(PolicyError::Registry);}
+            fetch_with_limit(&client,url,max)
+        }
+        _=>Err(PolicyError::Registry),
+    }
+}
 fn fetch_with_client(client:&Client,url:Url)->Result<Vec<u8>,PolicyError> {
     fetch_with_limit(client,url,MAX_ENVELOPE)
 }

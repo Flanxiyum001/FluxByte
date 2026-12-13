@@ -58,13 +58,14 @@ fn endpoint_ok(addr: SocketAddr) -> bool {
 
 /// Recalculate the remaining timeout before every socket operation, including
 /// TLS handshakes. This bounds slow clients that drip bytes into a connection.
-struct DeadlineSocket {
+pub(crate) struct DeadlineSocket {
     socket: TcpStream,
     deadline: Instant,
 }
 impl DeadlineSocket {
-    fn new(socket: TcpStream) -> Self {
-        Self { socket, deadline: Instant::now() + TIMEOUT }
+    fn new(socket: TcpStream) -> Self { Self::with_timeout(socket,TIMEOUT) }
+    pub(crate) fn with_timeout(socket:TcpStream,timeout:Duration)->Self{
+        Self{socket,deadline:Instant::now()+timeout}
     }
     fn remaining(&self) -> io::Result<Duration> {
         self.deadline.checked_duration_since(Instant::now())
