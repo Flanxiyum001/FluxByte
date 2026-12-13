@@ -150,7 +150,7 @@ impl PeerSource {
     }
 }
 impl PeerSource {
-    fn fetch_inner(&self,chunk:&Chunk,rate:Option<&PayloadRate>,stop:&dyn Fn()->bool)->Result<Vec<u8>,DeliveryError>{
+    pub(crate) fn fetch_inner(&self,chunk:&Chunk,rate:Option<&PayloadRate>,stop:&dyn Fn()->bool)->Result<Vec<u8>,DeliveryError>{
         let cancelled=||stop()||self.directory.as_ref().is_some_and(|peer|peer.stopped());
         if cancelled(){return Err(DeliveryError::Cancelled);}
         if !valid_hash(&chunk.hash) || chunk.size == 0 || chunk.size as usize > MAX_CHUNK {
